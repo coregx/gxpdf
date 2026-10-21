@@ -1153,3 +1153,50 @@ func TestParser_ParseDictionary_NonNameKey(t *testing.T) {
 		t.Error("expected error for non-name dictionary key, got nil")
 	}
 }
+
+// ============================================================================
+// Nesting Depth Limit Tests
+// ============================================================================
+
+func TestParser_NestingDepthLimit(t *testing.T) {
+	nestedArrays := func(n int) string {
+		return strings.Repeat("[", n) + strings.Repeat("]", n)
+	}
+	nestedDicts := func(n int) string {
+		return strings.Repeat("<< /K ", n) + "null" + strings.Repeat(" >>", n)
+	}
+
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{"arrays at limit", nestedArrays(MaxObjectNestingDepth), false},
+		{"arrays over limit", nestedArrays(MaxObjectNestingDepth + 1), true},
+		{"dicts at limit", nestedDicts(MaxObjectNestingDepth), false},
+		{"dicts over limit", nestedDicts(MaxObjectNestingDepth + 1), true},
+		{"mixed over limit", strings.Repeat("[<< /K ", MaxObjectNestingDepth/2) + "[" + strings.Repeat(">>]", MaxObjectNestingDepth/2) + "]", true},
+		{"very deep arrays", nestedArrays(100_000), true},
+		{"very deep dicts", nestedDicts(100_000), true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := NewParser(strings.NewReader(tt.input))
+			_, err := p.ParseObject()
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("ParseObject() error = %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrObjectNestingLimit) || !errors.Is(err, ErrResourceLimitExceeded) {
+				t.Fatalf("ParseObject() error = %v, want ErrObjectNestingLimit", err)
+			}
+			// The error is returned as is, not wrapped once per level.
+			if strings.Contains(err.Error(), "failed to parse") {
+				t.Fatalf("ParseObject() error = %v, want it unwrapped", err)
+			}
+		})
+	}
+}

@@ -33,7 +33,8 @@ var (
 // ErrResourceLimitExceeded is returned when a document exceeds a processing
 // limit that protects against maliciously crafted or corrupted input — for
 // example, Form XObjects that would expand into an unbounded amount of content
-// on a single page. Use errors.Is to detect it.
+// on a single page, or arrays nested too deeply to parse. Use errors.Is to
+// detect it.
 var ErrResourceLimitExceeded = extractor.ErrResourceLimitExceeded
 
 // IsEncrypted returns true if the error indicates an encrypted PDF.
