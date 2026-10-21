@@ -62,8 +62,10 @@ const maxXObjectDepth = 8
 const maxFormInvocationsPerPage = 100_000
 
 // ErrResourceLimitExceeded is returned when content exceeds a processing
-// limit that protects against maliciously crafted or corrupted documents.
-var ErrResourceLimitExceeded = errors.New("extractor: content exceeds processing limits")
+// limit that protects against maliciously crafted or corrupted documents. It
+// is parser.ErrResourceLimitExceeded, so parser and extractor limits share one
+// sentinel.
+var ErrResourceLimitExceeded = parser.ErrResourceLimitExceeded
 
 // TextExtractor extracts text with positional information from PDF pages.
 //
@@ -1063,15 +1065,21 @@ func (te *TextExtractor) processOperators(operators []*Operator) {
 
 // formContent returns the parsed content of a Form XObject, decoding and
 // parsing it only on first use within the page. A Form that cannot be decoded
-// or parsed yields nil (and is not retried).
+// or parsed yields nil (and is not retried), except that a processing limit hit
+// while parsing it is kept in limitErr, so the page fails instead of silently
+// losing the Form's content.
 func (te *TextExtractor) formContent(form *parser.Stream) []*Operator {
 	if operators, cached := te.formOperators[form]; cached {
 		return operators
 	}
 	var operators []*Operator
 	if data, err := te.decodeStream(form); err == nil && len(data) > 0 {
-		if parsed, err := NewContentParser(data).ParseOperators(); err == nil {
+		parsed, err := NewContentParser(data).ParseOperators()
+		switch {
+		case err == nil:
 			operators = parsed
+		case errors.Is(err, ErrResourceLimitExceeded) && te.limitErr == nil:
+			te.limitErr = err
 		}
 	}
 	te.formOperators[form] = operators

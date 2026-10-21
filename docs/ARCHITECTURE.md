@@ -455,12 +455,15 @@ in the file may be wrong or hostile. Rules for code that reads documents:
   exponentially.
 - **Skip and log malformed nodes; fail explicitly on exhausted budgets** with
   an error wrapping `ErrResourceLimitExceeded`, never by silently truncating.
+  The sentinel is defined in `internal/parser` so parser limits can wrap it;
+  `extractor` and the root package re-export the same value.
 
 | Walk | Guard | Limit |
 |------|-------|-------|
 | Page tree (`internal/parser/page_tree.go`) | visited set, iterative | depth 256 |
 | AcroForm fields (`internal/application/forms/field_tree.go`) | visited set | depth 64 |
 | Form XObjects (text extraction) | active-call set, parsed-content cache | depth 8, 100,000 invocations per page |
+| Nested arrays/dictionaries (`internal/parser/parser.go`, content operands in `internal/extractor/content_parser.go`) | depth checked on entering each container | 64 nested containers |
 
 Hostile-document regressions live in `hostile_documents_test.go`; test PDFs
 with arbitrary object graphs are built with `internal/testutil.BuildPDF`.

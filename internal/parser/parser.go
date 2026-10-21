@@ -3,10 +3,39 @@ package parser
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 )
+
+// ErrResourceLimitExceeded is wrapped by every error returned because a
+// document exceeds a processing limit that protects against crafted or
+// corrupted input. extractor.ErrResourceLimitExceeded and
+// gxpdf.ErrResourceLimitExceeded are this value. Use errors.Is to detect it.
+var ErrResourceLimitExceeded = errors.New("gxpdf: content exceeds processing limits")
+
+// MaxObjectNestingDepth is the number of arrays and dictionaries that may be
+// nested inside each other, in file objects and in content stream operands.
+// Real PDF objects nest only a few levels deep; the limit keeps a run of '['
+// or '<<' from growing the call stack until the runtime aborts with a stack
+// overflow, which cannot be recovered.
+const MaxObjectNestingDepth = 64
+
+// ErrObjectNestingLimit is returned when arrays and dictionaries are nested
+// more than MaxObjectNestingDepth deep. It wraps ErrResourceLimitExceeded.
+var ErrObjectNestingLimit = fmt.Errorf("%w: object nesting limit exceeded", ErrResourceLimitExceeded)
+
+// CheckObjectNestingDepth returns an error wrapping ErrObjectNestingLimit when
+// a container at the given depth (1 for an outermost array or dictionary)
+// is nested too deeply.
+func CheckObjectNestingDepth(depth int) error {
+	if depth > MaxObjectNestingDepth {
+		return fmt.Errorf("%w: more than %d nested arrays or dictionaries",
+			ErrObjectNestingLimit, MaxObjectNestingDepth)
+	}
+	return nil
+}
 
 // Use keyword constants from token.go
 
@@ -94,6 +123,13 @@ func (p *Parser) match(expected TokenType) bool {
 //
 //nolint:cyclop,funlen // Object parsing inherently requires checking many types.
 func (p *Parser) ParseObject() (PdfObject, error) {
+	return p.parseObjectAtDepth(0)
+}
+
+// parseObjectAtDepth parses an object enclosed in depth arrays or dictionaries.
+//
+//nolint:cyclop,funlen // Object parsing inherently requires checking many types.
+func (p *Parser) parseObjectAtDepth(depth int) (PdfObject, error) {
 	switch p.current.Type {
 	case TokenInteger:
 		// Could be an integer, or start of indirect reference (N G R)
@@ -163,10 +199,10 @@ func (p *Parser) ParseObject() (PdfObject, error) {
 		return NewNull(), nil
 
 	case TokenArrayStart:
-		return p.parseArray()
+		return p.parseArrayAtDepth(depth + 1)
 
 	case TokenDictStart:
-		return p.parseDictionary()
+		return p.parseDictionaryAtDepth(depth + 1)
 
 	case TokenEOF:
 		return nil, io.EOF
@@ -177,8 +213,12 @@ func (p *Parser) ParseObject() (PdfObject, error) {
 	}
 }
 
-// parseArray parses a PDF array: [ obj1 obj2 ... ].
-func (p *Parser) parseArray() (*Array, error) {
+// parseArrayAtDepth parses a PDF array: [ obj1 obj2 ... ]. depth counts the
+// array itself and the containers enclosing it.
+func (p *Parser) parseArrayAtDepth(depth int) (*Array, error) {
+	if err := CheckObjectNestingDepth(depth); err != nil {
+		return nil, err
+	}
 	// Expect '['
 	if err := p.expect(TokenArrayStart); err != nil {
 		return nil, err
@@ -193,7 +233,10 @@ func (p *Parser) parseArray() (*Array, error) {
 				p.current.Line, p.current.Column)
 		}
 
-		obj, err := p.ParseObject()
+		obj, err := p.parseObjectAtDepth(depth)
+		if errors.Is(err, ErrObjectNestingLimit) {
+			return nil, err // returned as is, not wrapped once per level
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse array element: %w", err)
 		}
@@ -211,6 +254,15 @@ func (p *Parser) parseArray() (*Array, error) {
 
 // parseDictionary parses a PDF dictionary: << /Key1 value1 /Key2 value2 >>.
 func (p *Parser) parseDictionary() (*Dictionary, error) {
+	return p.parseDictionaryAtDepth(1)
+}
+
+// parseDictionaryAtDepth parses a dictionary; depth counts the dictionary
+// itself and the containers enclosing it.
+func (p *Parser) parseDictionaryAtDepth(depth int) (*Dictionary, error) {
+	if err := CheckObjectNestingDepth(depth); err != nil {
+		return nil, err
+	}
 	// Expect '<<'
 	if err := p.expect(TokenDictStart); err != nil {
 		return nil, err
@@ -234,7 +286,10 @@ func (p *Parser) parseDictionary() (*Dictionary, error) {
 		_ = p.advance()
 
 		// Parse value
-		value, err := p.ParseObject()
+		value, err := p.parseObjectAtDepth(depth)
+		if errors.Is(err, ErrObjectNestingLimit) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse dictionary value for key %q: %w", key, err)
 		}

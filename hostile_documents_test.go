@@ -118,6 +118,37 @@ func TestHostileDocuments(t *testing.T) {
 			},
 		},
 		{
+			name: "deeply nested operand inside a Form XObject",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>",
+				testutil.Stream("", "/X Do"),
+				testutil.Stream("/Type /XObject /Subtype /Form /BBox [0 0 612 792]", strings.Repeat("[", 100)+strings.Repeat("]", 100)+" TJ"),
+			},
+			check: func(t *testing.T, doc *Document) {
+				_, err := doc.ExtractTextFromPage(1)
+				if !errors.Is(err, ErrResourceLimitExceeded) {
+					t.Errorf("ExtractTextFromPage error = %v, want ErrResourceLimitExceeded", err)
+				}
+			},
+		},
+		{
+			name: "deeply nested content stream operand",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+				testutil.Stream("", strings.Repeat("[", 100_000)+strings.Repeat("]", 100_000)+" TJ"),
+			},
+			check: func(t *testing.T, doc *Document) {
+				_, err := doc.ExtractTextFromPage(1)
+				if !errors.Is(err, ErrResourceLimitExceeded) {
+					t.Errorf("ExtractTextFromPage error = %v, want ErrResourceLimitExceeded", err)
+				}
+			},
+		},
+		{
 			name:    "exponential Form XObject graph",
 			objects: formBomb(),
 			check: func(t *testing.T, doc *Document) {
@@ -170,8 +201,9 @@ func xrefStreamPDF(dict string, data []byte) []byte {
 // crashed the process while being opened. OpenFromBytes must return an error.
 func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
 	tests := []struct {
-		name string
-		pdf  []byte
+		name    string
+		pdf     []byte
+		wantErr error // nil accepts any error
 	}{
 		{
 			name: "XRef stream /W entry is a name",
@@ -181,6 +213,14 @@ func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
 			name: "XRef stream /Index asks for a billion entries",
 			pdf:  xrefStreamPDF("/Size 4 /W [0 0 0] /Index [0 2147483647]", []byte{0}),
 		},
+		{
+			name: "deeply nested catalog entry",
+			pdf: testutil.BuildPDF(
+				"<< /Type /Catalog /Pages 2 0 R /Nested "+strings.Repeat("[", 100_000)+strings.Repeat("]", 100_000)+" >>",
+				"<< /Type /Pages /Kids [] /Count 0 >>",
+			),
+			wantErr: ErrResourceLimitExceeded,
+		},
 	}
 
 	for _, tt := range tests {
@@ -189,6 +229,9 @@ func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
 			if err == nil {
 				doc.Close()
 				t.Fatal("OpenFromBytes succeeded, want error")
+			}
+			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+				t.Fatalf("OpenFromBytes error = %v, want %v", err, tt.wantErr)
 			}
 		})
 	}
