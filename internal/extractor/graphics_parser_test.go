@@ -1,6 +1,7 @@
 package extractor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/coregx/gxpdf/internal/parser"
@@ -664,4 +665,48 @@ func TestFillPathIgnored_BeforeFix(t *testing.T) {
 				"operator %q must produce GraphicsTypeRectangle", tt.operator)
 		})
 	}
+}
+
+func runGraphicsContent(t *testing.T, gp *GraphicsParser, content string) {
+	t.Helper()
+	ops, err := NewContentParser([]byte(content)).ParseOperators()
+	require.NoError(t, err)
+	for _, op := range ops {
+		gp.processOperator(op)
+	}
+}
+
+// The current path is not part of the graphics state, so q/Q neither save nor
+// restore it.
+func TestGraphicsParser_CurrentPathNotSavedByQ(t *testing.T) {
+	gp := &GraphicsParser{state: NewGraphicsState()}
+	runGraphicsContent(t, gp, "0 0 m 10 0 l q 2 w")
+	require.Len(t, gp.stateStack, 1)
+	assert.Nil(t, gp.stateStack[0].CurrentPath)
+
+	runGraphicsContent(t, gp, "Q 10 10 l")
+	assert.Equal(t, 1.0, gp.state.LineWidth, "Q restores graphics state parameters")
+	assert.Equal(t, []Point{{X: 0, Y: 0}, {X: 10, Y: 0}, {X: 10, Y: 10}}, gp.state.CurrentPath,
+		"path continues across q/Q")
+}
+
+// q operators beyond maxGraphicsStateDepth are ignored, and so are the Q
+// operators that match them; parsing never fails.
+func TestGraphicsParser_StateDepthLimit(t *testing.T) {
+	const extra = 3
+	gp := &GraphicsParser{state: NewGraphicsState()}
+	runGraphicsContent(t, gp, strings.Repeat("q 2 w ", maxGraphicsStateDepth+extra))
+	assert.Len(t, gp.stateStack, maxGraphicsStateDepth)
+	assert.Equal(t, extra, gp.ignoredSaves)
+
+	runGraphicsContent(t, gp, strings.Repeat("Q ", extra))
+	assert.Len(t, gp.stateStack, maxGraphicsStateDepth, "Q matching an ignored q is ignored")
+	assert.Zero(t, gp.ignoredSaves)
+
+	runGraphicsContent(t, gp, strings.Repeat("Q ", maxGraphicsStateDepth))
+	assert.Empty(t, gp.stateStack)
+	assert.Equal(t, 1.0, gp.state.LineWidth, "the outermost Q restores the initial state")
+
+	runGraphicsContent(t, gp, "Q Q")
+	assert.Empty(t, gp.stateStack, "unmatched Q is ignored")
 }

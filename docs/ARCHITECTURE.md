@@ -466,6 +466,7 @@ in the file may be wrong or hostile. Rules for code that reads documents:
 | Nested arrays/dictionaries (`internal/parser/parser.go`, content operands in `internal/extractor/content_parser.go`) | depth checked on entering each container | 64 nested containers |
 | Object streams (`ParseObjectStream`, `internal/parser/parser.go`) | `/N` checked before it sizes an allocation; offsets in range and non-decreasing | 100,000 objects per stream |
 | Cross-reference sections (`/Prev` and `/XRefStm` chain, `internal/parser/reader.go`) | one entry budget shared by every section, taken before a section builds its entries | 2,000,000 entries per document |
+| Graphics state stack (`q`/`Q`, `internal/extractor/graphics_parser.go`) | saved states omit the current path, so each costs a fixed size. Compatibility exception: excess saves and their matching restores are skipped, with an overflow warning, instead of returning a resource-limit error, because unclosed `q` is common in real files | 4,096 saved states |
 
 Hostile-document regressions live in `hostile_documents_test.go`; test PDFs
 with arbitrary object graphs are built with `internal/testutil.BuildPDF`.
