@@ -547,8 +547,10 @@ func (p *CMapParser) nextToken() string {
 		depth := 1
 		for p.pos < p.length && depth > 0 {
 			if p.data[p.pos] == '\\' {
-				// Skip escaped character
-				p.pos += 2
+				// Skip the backslash and the escaped character, if any. A
+				// trailing backslash ends the (unterminated) string like
+				// end of data does, instead of moving past the end.
+				p.pos = min(p.pos+2, p.length)
 				continue
 			}
 			if p.data[p.pos] == '(' {

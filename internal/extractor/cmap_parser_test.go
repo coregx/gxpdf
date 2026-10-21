@@ -445,3 +445,41 @@ func BenchmarkCMapTable_GetUnicode(b *testing.B) {
 		_, _ = table.GetUnicode(uint16(i % 1000))
 	}
 }
+
+// A literal string ending in a backslash must not move the tokenizer past the
+// end of the data.
+func TestCMapParser_TrailingBackslashInLiteralString(t *testing.T) {
+	tests := []struct{ name, input string }{
+		{"empty string", "begincmap (\\"},
+		{"after text", "begincmap (abc\\"},
+		{"nested parenthesis", "begincmap ((nested\\"},
+		{"dictionary value", "begincmap /Registry (Adobe\\"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Cap the slice at its length so reading past the end panics
+			// even when the allocation has spare capacity.
+			data := []byte(tt.input)
+			data = data[:len(data):len(data)]
+			require.NotPanics(t, func() {
+				_, _ = ParseCMapStream(data)
+			})
+		})
+	}
+
+	t.Run("escaped parenthesis still skipped", func(t *testing.T) {
+		cmapData := `
+begincmap
+/CIDSystemInfo << /Registry (Adobe\)) /Ordering (UCS) >> def
+1 beginbfchar
+<0001> <0041>
+endbfchar
+endcmap
+`
+		table, err := ParseCMapStream([]byte(cmapData))
+		require.NoError(t, err)
+		unicode, ok := table.GetUnicode(0x0001)
+		assert.True(t, ok)
+		assert.Equal(t, 'A', unicode)
+	})
+}

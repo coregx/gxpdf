@@ -149,6 +149,24 @@ func TestHostileDocuments(t *testing.T) {
 			},
 		},
 		{
+			// The CMap is "begincmap (" and a backslash, hex-encoded so that
+			// the decoded data has no spare capacity after the backslash.
+			name: "ToUnicode CMap ends inside a string escape",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+				testutil.Stream("", "BT /F1 12 Tf 72 700 Td (A) Tj ET"),
+				"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
+				testutil.Stream("/Filter /ASCIIHexDecode", "626567696e636d617020285c>"),
+			},
+			check: func(t *testing.T, doc *Document) {
+				if _, err := doc.ExtractTextFromPage(1); err != nil {
+					t.Errorf("ExtractTextFromPage: %v", err)
+				}
+			},
+		},
+		{
 			name:    "exponential Form XObject graph",
 			objects: formBomb(),
 			check: func(t *testing.T, doc *Document) {
