@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -163,6 +164,31 @@ func TestHostileDocuments(t *testing.T) {
 			check: func(t *testing.T, doc *Document) {
 				if _, err := doc.ExtractTextFromPage(1); err != nil {
 					t.Errorf("ExtractTextFromPage: %v", err)
+				}
+			},
+		},
+		{
+			// A long current path followed by more q operators than the
+			// graphics state stack holds: q must not copy the path into each
+			// saved state, and extra q operators must not fail the page.
+			name: "long path followed by unbalanced q operators",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+				testutil.Stream("", "1 1 m\n"+strings.Repeat("2 2 l\n", 500)+strings.Repeat("q\n", 5000)),
+			},
+			check: func(t *testing.T, doc *Document) {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				_, err := doc.ExtractTablesWithOptions(DefaultExtractionOptions())
+				runtime.ReadMemStats(&after)
+				if err != nil {
+					t.Errorf("ExtractTablesWithOptions: %v", err)
+				}
+				// Copying the path on every q allocates about 40 MB here.
+				if delta := after.TotalAlloc - before.TotalAlloc; delta > 16<<20 {
+					t.Errorf("ExtractTablesWithOptions allocated %d bytes", delta)
 				}
 			},
 		},

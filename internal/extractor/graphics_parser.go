@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/coregx/gxpdf/internal/parser"
+	"github.com/coregx/gxpdf/logging"
 )
 
 // GraphicsElement represents a graphics element extracted from a PDF page.
@@ -106,7 +107,17 @@ type GraphicsParser struct {
 	elements   []*GraphicsElement
 	state      *GraphicsState
 	stateStack []*GraphicsState // graphics state stack for q/Q operators
+	// ignoredSaves counts q operators ignored because the stack was full;
+	// the Q operators that match them are ignored too.
+	ignoredSaves int
 }
+
+// maxGraphicsStateDepth bounds the graphics state stack of one page. ISO
+// 32000-1 Annex C gives 28 as a typical q nesting limit; some generators
+// never close their q operators, so the stack is kept much deeper, and q
+// operators beyond it are ignored instead of failing the page. A saved state
+// does not include the current path, so the full stack takes under 1 MiB.
+const maxGraphicsStateDepth = 4096
 
 // GraphicsState tracks the current graphics state during parsing.
 type GraphicsState struct {
@@ -160,6 +171,7 @@ func (gp *GraphicsParser) ParseFromPage(pageNum int) ([]*GraphicsElement, error)
 	gp.elements = []*GraphicsElement{}
 	gp.state = NewGraphicsState()
 	gp.stateStack = nil
+	gp.ignoredSaves = 0
 
 	// Get page
 	page, err := gp.reader.GetPageWithContext(gp.ctx, pageNum)
@@ -522,34 +534,50 @@ func (gp *GraphicsParser) transformPoint(x, y float64) Point {
 	return NewPoint(tx, ty)
 }
 
-// saveState pushes a deep copy of the current graphics state onto the stack.
-// This implements the PDF "q" (save graphics state) operator.
+// saveState pushes a copy of the current graphics state onto the stack.
+// This implements the PDF "q" (save graphics state) operator. Once the stack
+// holds maxGraphicsStateDepth states, further q operators are counted and
+// ignored.
+//
+// The current path is not a graphics state parameter (ISO 32000-1 §8.4.1,
+// Tables 52 and 53), so it is not saved: q and Q leave it unchanged.
+// Conforming content cannot use q inside a path object (§8.2, Figure 9), so
+// the path is empty there anyway.
 //
 // Reference: PDF 1.7 specification, Section 8.4.4 (Graphics State Operators).
 func (gp *GraphicsParser) saveState() {
-	saved := *gp.state
-	// Deep copy the CurrentPath slice so the saved state is independent.
-	if len(gp.state.CurrentPath) > 0 {
-		saved.CurrentPath = make([]Point, len(gp.state.CurrentPath))
-		copy(saved.CurrentPath, gp.state.CurrentPath)
-	} else {
-		saved.CurrentPath = []Point{}
+	if len(gp.stateStack) >= maxGraphicsStateDepth {
+		if gp.ignoredSaves == 0 {
+			logging.Logger().Warn("graphics state stack full; ignoring further q operators",
+				"limit", maxGraphicsStateDepth)
+		}
+		gp.ignoredSaves++
+		return
 	}
+	saved := *gp.state
+	saved.CurrentPath = nil
 	gp.stateStack = append(gp.stateStack, &saved)
 }
 
 // restoreState pops the top of the graphics state stack and restores it as the
 // current state. This implements the PDF "Q" (restore graphics state) operator.
 //
-// A Q without a matching q (malformed PDF) is silently ignored.
+// A Q without a matching q (malformed PDF) is silently ignored, as is a Q
+// that matches a q ignored by saveState.
 //
 // Reference: PDF 1.7 specification, Section 8.4.4 (Graphics State Operators).
 func (gp *GraphicsParser) restoreState() {
+	if gp.ignoredSaves > 0 {
+		gp.ignoredSaves--
+		return
+	}
 	n := len(gp.stateStack)
 	if n == 0 {
 		return
 	}
+	currentPath := gp.state.CurrentPath
 	gp.state = gp.stateStack[n-1]
+	gp.state.CurrentPath = currentPath
 	gp.stateStack = gp.stateStack[:n-1]
 }
 
