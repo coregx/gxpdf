@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -91,6 +92,46 @@ func TestParseObjectStream(t *testing.T) {
 			firstOffset: 100,
 			wantErr:     true,
 			errContains: "invalid first offset",
+		},
+		{
+			name:        "numObjects exceeds header capacity",
+			decodedData: "1 0 2 3 42 43",
+			numObjects:  1_000,
+			firstOffset: 8,
+			wantErr:     true,
+			errContains: "exceeds object stream header capacity",
+		},
+		{
+			name:        "numObjects exceeds absolute limit",
+			decodedData: "1 0 42",
+			numObjects:  maxObjectStreamObjects + 1,
+			firstOffset: 4,
+			wantErr:     true,
+			errContains: "exceeds 100000 objects",
+		},
+		{
+			name:        "descending offsets",
+			decodedData: "1 5 2 0 0123456789",
+			numObjects:  2,
+			firstOffset: 8,
+			wantErr:     true,
+			errContains: "offsets decrease",
+		},
+		{
+			name:        "negative offset",
+			decodedData: "1 0 2 -1 42 43",
+			numObjects:  2,
+			firstOffset: 9,
+			wantErr:     true,
+			errContains: "invalid offset -1",
+		},
+		{
+			name:        "next offset beyond object data",
+			decodedData: "1 0 2 99 42 43",
+			numObjects:  2,
+			firstOffset: 9,
+			wantErr:     true,
+			errContains: "invalid offset 99",
 		},
 	}
 
@@ -510,5 +551,21 @@ func getObjectTypeString(obj PdfObject) string {
 		return "array"
 	default:
 		return "unknown"
+	}
+}
+
+// TestParseObjectStream_HugeCountDoesNotPreallocate checks that an untrusted
+// /N is validated before it sizes any allocation.
+func TestParseObjectStream_HugeCountDoesNotPreallocate(t *testing.T) {
+	p := NewParser(bytes.NewReader(nil))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := p.ParseObjectStream([]byte{}, 50_000_000, 0)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrResourceLimitExceeded) {
+		t.Fatalf("ParseObjectStream() error = %v, want ErrResourceLimitExceeded", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 1<<20 {
+		t.Fatalf("ParseObjectStream allocated %d bytes for an empty stream", delta)
 	}
 }

@@ -525,6 +525,12 @@ func (p *Parser) getReaderFromLexer() *bufio.Reader {
 	return p.lexer.reader
 }
 
+// maxObjectStreamObjects bounds the /N object count of one object stream.
+// Writers put a few hundred objects in each stream at most (qpdf and Acrobat
+// write about 100); the limit keeps an untrusted /N from sizing large
+// allocations.
+const maxObjectStreamObjects = 100_000
+
 // ParseObjectStream parses an Object Stream (PDF 1.5+) and returns the contained objects.
 //
 // Object Streams compress multiple objects together for efficiency. The format is:
@@ -555,6 +561,17 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 	if firstOffset < 0 || firstOffset > len(decodedData) {
 		return nil, fmt.Errorf("invalid first offset: %d (data length: %d)", firstOffset, len(decodedData))
 	}
+	// Validate the untrusted /N before using it as an allocation capacity or
+	// loop bound. Every header entry is two integer tokens separated by
+	// whitespace from each other and from the next entry, so even the
+	// shortest form ("0 0 ") takes four bytes (three for the final entry).
+	if numObjects > maxObjectStreamObjects {
+		return nil, fmt.Errorf("%w: object stream /N %d exceeds %d objects",
+			ErrResourceLimitExceeded, numObjects, maxObjectStreamObjects)
+	}
+	if maxFromHeader := (firstOffset + 1) / 4; numObjects > maxFromHeader {
+		return nil, fmt.Errorf("object count %d exceeds object stream header capacity %d", numObjects, maxFromHeader)
+	}
 
 	// Parse the header section (object numbers and offsets)
 	headerData := decodedData[:firstOffset]
@@ -566,6 +583,7 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 		offset int
 	}
 	objects := make([]objInfo, 0, numObjects)
+	objectDataLength := len(decodedData) - firstOffset
 
 	for i := 0; i < numObjects; i++ {
 		// Read object number
@@ -586,6 +604,17 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 		if err != nil {
 			return nil, fmt.Errorf("invalid offset at index %d: %w", i, err)
 		}
+		// Offsets index into the object data, and each object ends where the
+		// next one starts, so they must not decrease (ISO 32000-2 §7.5.7
+		// requires them in increasing order).
+		if offset < 0 || offset > objectDataLength {
+			return nil, fmt.Errorf("invalid offset %d for object %d (object data length: %d)",
+				offset, objNum, objectDataLength)
+		}
+		if i > 0 && offset < objects[i-1].offset {
+			return nil, fmt.Errorf("object stream offsets decrease at index %d: %d follows %d",
+				i, offset, objects[i-1].offset)
+		}
 		_ = headerParser.advance()
 
 		objects = append(objects, objInfo{number: objNum, offset: offset})
@@ -597,16 +626,10 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 
 	for i, info := range objects {
 		// Calculate the end offset (start of next object, or end of data)
+		// Offsets were validated as in range and non-decreasing above.
 		endOffset := len(objectData)
 		if i+1 < len(objects) {
 			endOffset = objects[i+1].offset
-		}
-
-		if info.offset < 0 || info.offset > len(objectData) {
-			return nil, fmt.Errorf("invalid offset %d for object %d", info.offset, info.number)
-		}
-		if endOffset > len(objectData) {
-			endOffset = len(objectData)
 		}
 
 		// Extract this object's data

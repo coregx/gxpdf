@@ -197,6 +197,32 @@ func xrefStreamPDF(dict string, data []byte) []byte {
 	return buf.Bytes()
 }
 
+// objectStreamPDF assembles a PDF whose catalog (object 1) is the first object
+// of an object stream (object 3) with the given /N, /First and data. Object 2
+// is an empty page tree and object 4 the XRef stream.
+func objectStreamPDF(n, first int, data string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n")
+	offsets := []int{0, 0, buf.Len()}
+	buf.WriteString("2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+	offsets = append(offsets, buf.Len())
+	fmt.Fprintf(&buf, "3 0 obj\n<< /Type /ObjStm /N %d /First %d /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+		n, first, len(data), data)
+	offsets = append(offsets, buf.Len())
+	// /W [1 4 2]: object 1 is entry 0 of object stream 3, objects 2 to 4 are
+	// at the offsets recorded above.
+	var entries bytes.Buffer
+	entries.Write([]byte{0, 0, 0, 0, 0, 0xff, 0xff})
+	entries.Write([]byte{2, 0, 0, 0, 3, 0, 0})
+	for _, offset := range offsets[2:] {
+		entries.Write([]byte{1, byte(offset >> 24), byte(offset >> 16), byte(offset >> 8), byte(offset), 0, 0})
+	}
+	fmt.Fprintf(&buf, "4 0 obj\n<< /Type /XRef /Size 5 /W [1 4 2] /Root 1 0 R /Length %d >>\nstream\n", entries.Len())
+	buf.Write(entries.Bytes())
+	fmt.Fprintf(&buf, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", offsets[4])
+	return buf.Bytes()
+}
+
 // TestHostileDocumentsRejectedOnOpen covers malformed files that previously
 // crashed the process while being opened. OpenFromBytes must return an error.
 func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
@@ -220,6 +246,15 @@ func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
 				"<< /Type /Pages /Kids [] /Count 0 >>",
 			),
 			wantErr: ErrResourceLimitExceeded,
+		},
+		{
+			name:    "object stream /N far larger than its header",
+			pdf:     objectStreamPDF(2_000_000, 4, "1 0 << /Type /Catalog /Pages 2 0 R >>"),
+			wantErr: ErrResourceLimitExceeded,
+		},
+		{
+			name: "object stream offsets decrease",
+			pdf:  objectStreamPDF(2, 8, "1 5 9 0 null << /Type /Catalog /Pages 2 0 R >>"),
 		},
 	}
 
