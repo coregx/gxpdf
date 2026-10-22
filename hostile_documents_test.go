@@ -168,6 +168,31 @@ func TestHostileDocuments(t *testing.T) {
 			},
 		},
 		{
+			// Spec-conformant, not hostile: the parts of a /Contents array are
+			// read as one stream, and an array may name a stream twice. The
+			// page content is held to one stream's decode limit as a whole.
+			name: "content array names one stream twice",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents [4 0 R 4 0 R] >>",
+				testutil.Stream("", "BT /F1 12 Tf 72 700 Td (Twice) Tj ET"),
+				"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+			},
+			check: func(t *testing.T, doc *Document) {
+				text, err := doc.ExtractTextFromPage(1)
+				if err != nil {
+					t.Fatalf("ExtractTextFromPage: %v", err)
+				}
+				if n := strings.Count(text, "Twice"); n != 2 {
+					t.Errorf("ExtractTextFromPage = %q, want the text twice", text)
+				}
+				if _, err := doc.ExtractTablesWithOptions(DefaultExtractionOptions()); err != nil {
+					t.Errorf("ExtractTablesWithOptions: %v", err)
+				}
+			},
+		},
+		{
 			// Every line maps all 65,536 codes. Writing every code of every
 			// line took 2 to 7 ms a line, so this page took over six minutes.
 			name: "ToUnicode CMap repeats a full-width bfrange",
