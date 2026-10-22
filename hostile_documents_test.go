@@ -168,6 +168,30 @@ func TestHostileDocuments(t *testing.T) {
 			},
 		},
 		{
+			// Every line maps all 65,536 codes. Writing every code of every
+			// line took 2 to 7 ms a line, so this page took over six minutes.
+			name: "ToUnicode CMap repeats a full-width bfrange",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+				testutil.Stream("", "BT /F1 12 Tf 72 700 Td (A) Tj ET"),
+				"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
+				testutil.Stream("", "begincmap\n200000 beginbfrange\n"+
+					strings.Repeat("<0000> <FFFF> <0020>\n", 200_000)+
+					"<41> <41> <005A>\nendbfrange\nendcmap"),
+			},
+			check: func(t *testing.T, doc *Document) {
+				text, err := doc.ExtractTextFromPage(1)
+				if err != nil {
+					t.Fatalf("ExtractTextFromPage: %v", err)
+				}
+				if !strings.Contains(text, "Z") {
+					t.Errorf("ExtractTextFromPage = %q, want the ToUnicode mapping A -> Z", text)
+				}
+			},
+		},
+		{
 			// A long current path followed by more q operators than the
 			// graphics state stack holds: q must not copy the path into each
 			// saved state, and extra q operators must not fail the page.
