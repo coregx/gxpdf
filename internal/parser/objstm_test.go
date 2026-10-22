@@ -495,6 +495,77 @@ func TestStreamDecodeResolvesFilterFromObjectStream(t *testing.T) {
 	}
 }
 
+// objectStreamChainReader returns a reader over n object streams, objects 1
+// to n. The /Filter of stream k (k < n) is object n+k, a null stored in
+// stream k+1, so decoding stream 1 decodes the whole chain. Stream 1 holds
+// the object to read, objectStreamChainTarget(n), also a null.
+func objectStreamChainReader(n int) *Reader {
+	var source bytes.Buffer
+	xref := NewXRefTable()
+	for k := 1; k <= n; k++ {
+		filter := ""
+		if k < n {
+			filter = fmt.Sprintf(" /Filter %d 0 R", n+k)
+		}
+		header := fmt.Sprintf("%d 0 ", n+k-1)
+		if k == 1 {
+			header = fmt.Sprintf("%d 0 ", objectStreamChainTarget(n))
+		}
+		content := header + "null"
+		xref.AddEntry(NewXRefEntry(k, XRefEntryInUse, int64(source.Len()), 0))
+		fmt.Fprintf(&source, "%d 0 obj\n<< /Type /ObjStm /N 1 /First %d%s /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+			k, len(header), filter, len(content), content)
+		if k > 1 {
+			xref.AddEntry(NewXRefEntry(n+k-1, XRefEntryCompressed, int64(k), 0))
+		}
+	}
+	xref.AddEntry(NewXRefEntry(objectStreamChainTarget(n), XRefEntryCompressed, 1, 0))
+	data := source.Bytes()
+	return &Reader{
+		src:         bytes.NewReader(data),
+		fileSize:    int64(len(data)),
+		xrefTable:   xref,
+		objectCache: make(map[int]PdfObject),
+		objStmCache: make(map[int]map[int]PdfObject),
+	}
+}
+
+func objectStreamChainTarget(n int) int { return 2 * n }
+
+// TestObjectStreamDecodeChainDepth covers object streams that need each other
+// to decode: a chain as deep as maxObjectStreamDecodeDepth still resolves, a
+// deeper one fails with the resource limit instead of recursing per stream.
+func TestObjectStreamDecodeChainDepth(t *testing.T) {
+	tests := []struct {
+		n       int
+		wantErr bool
+	}{
+		{n: 1},
+		{n: 2},
+		{n: maxObjectStreamDecodeDepth},
+		{n: maxObjectStreamDecodeDepth + 1, wantErr: true},
+		{n: 5_000, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%d streams", tt.n), func(t *testing.T) {
+			reader := objectStreamChainReader(tt.n)
+			object, err := reader.GetObjectWithContext(context.Background(), objectStreamChainTarget(tt.n))
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := object.(*Null); !ok {
+					t.Fatalf("object = %#v, want null", object)
+				}
+				return
+			}
+			if !errors.Is(err, ErrResourceLimitExceeded) {
+				t.Fatalf("error = %v, want ErrResourceLimitExceeded", err)
+			}
+		})
+	}
+}
+
 func newIndirectDecodeParamsObjectStreamReader(t *testing.T, targetEntry *XRefEntry) *Reader {
 	t.Helper()
 	decodedObjectStream := []byte("10 0 42")
