@@ -556,76 +556,9 @@ func hasTrailingWhitespace(text string) bool {
 	return unicode.IsSpace(r)
 }
 
-// getPageContent retrieves and decodes the content stream(s) for a page.
-//
-// A page can have a single content stream or an array of content streams.
-// We concatenate all streams and return the decoded content.
-//
-//nolint:cyclop // PDF page content handling requires checking multiple cases
+// getPageContent returns the decoded content of page (see pageContent).
 func (te *TextExtractor) getPageContent(page *parser.Dictionary) ([]byte, error) {
-	contentsObj := page.Get("Contents")
-	if contentsObj == nil {
-		// No content stream - empty page
-		return []byte{}, nil
-	}
-
-	// Resolve if it's an indirect reference
-	if ref, ok := contentsObj.(*parser.IndirectReference); ok {
-		resolved, err := te.reader.GetObjectWithContext(te.ctx, ref.Number)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve contents reference: %w", err)
-		}
-		contentsObj = resolved
-	}
-
-	var allContent []byte
-
-	// Check if it's a single stream or an array of streams
-	switch obj := contentsObj.(type) {
-	case *parser.Stream:
-		// Single stream
-		content, err := te.decodeStream(obj)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode content stream: %w", err)
-		}
-		allContent = content
-
-	case *parser.Array:
-		// Array of streams - concatenate them
-		for i := 0; i < obj.Len(); i++ {
-			streamRef := obj.Get(i)
-			if streamRef == nil {
-				return nil, fmt.Errorf("content stream %d is null", i)
-			}
-
-			// Resolve indirect reference
-			if ref, ok := streamRef.(*parser.IndirectReference); ok {
-				resolved, err := te.reader.GetObjectWithContext(te.ctx, ref.Number)
-				if err != nil {
-					return nil, fmt.Errorf("failed to resolve content stream %d: %w", i, err)
-				}
-				streamRef = resolved
-			}
-
-			// Decode stream
-			stream, ok := streamRef.(*parser.Stream)
-			if !ok {
-				return nil, fmt.Errorf("content stream %d is %T, want Stream", i, streamRef)
-			}
-			content, err := te.decodeStream(stream)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decode content stream %d: %w", i, err)
-			}
-			allContent = append(allContent, content...)
-			// Add space between streams for safety
-			allContent = append(allContent, ' ')
-		}
-
-	default:
-		return nil, fmt.Errorf("unexpected Contents type: %T", obj)
-	}
-
-	return allContent, nil
+	return pageContent(te.ctx, te.reader, page)
 }
 
 // decodeStream delegates to the parser's canonical bounded filter pipeline.

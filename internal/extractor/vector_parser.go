@@ -216,57 +216,9 @@ func (vp *VectorParser) getPageResources(page *parser.Dictionary) *parser.Dictio
 	return parser.NewDictionary()
 }
 
-// getPageContent retrieves and concatenates content stream bytes for a page.
-//
-//nolint:cyclop,dupl // Similar to GraphicsParser.getPageContent, refactoring later.
+// getPageContent returns the decoded content of page (see pageContent).
 func (vp *VectorParser) getPageContent(page *parser.Dictionary) ([]byte, error) {
-	contentsObj := page.Get("Contents")
-	if contentsObj == nil {
-		return []byte{}, nil
-	}
-
-	if ref, ok := contentsObj.(*parser.IndirectReference); ok {
-		resolved, err := vp.reader.GetObjectWithContext(vp.ctx, ref.Number)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve contents reference: %w", err)
-		}
-		contentsObj = resolved
-	}
-
-	switch obj := contentsObj.(type) {
-	case *parser.Stream:
-		return vp.decodeStream(obj)
-
-	case *parser.Array:
-		var all []byte
-		for i := 0; i < obj.Len(); i++ {
-			streamRef := obj.Get(i)
-			if streamRef == nil {
-				return nil, fmt.Errorf("content stream %d is null", i)
-			}
-			if ref, ok := streamRef.(*parser.IndirectReference); ok {
-				resolved, err := vp.reader.GetObjectWithContext(vp.ctx, ref.Number)
-				if err != nil {
-					return nil, fmt.Errorf("failed to resolve content stream %d: %w", i, err)
-				}
-				streamRef = resolved
-			}
-			stream, ok := streamRef.(*parser.Stream)
-			if !ok {
-				return nil, fmt.Errorf("content stream %d is %T, want Stream", i, streamRef)
-			}
-			content, err := vp.decodeStream(stream)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decode content stream %d: %w", i, err)
-			}
-			all = append(all, content...)
-			all = append(all, ' ')
-		}
-		return all, nil
-
-	default:
-		return nil, fmt.Errorf("unexpected Contents type: %T", obj)
-	}
+	return pageContent(vp.ctx, vp.reader, page)
 }
 
 // decodeStream delegates to the parser's canonical bounded filter pipeline.
