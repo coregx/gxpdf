@@ -113,10 +113,11 @@ type GraphicsParser struct {
 }
 
 // maxGraphicsStateDepth bounds the graphics state stack of one page. ISO
-// 32000-1 Annex C gives 28 as a typical q nesting limit; some generators
-// never close their q operators, so the stack is kept much deeper, and q
-// operators beyond it are ignored instead of failing the page. A saved state
-// does not include the current path, so the full stack takes under 1 MiB.
+// 32000-2 Annex C notes that earlier PDF versions limited q nesting to 28;
+// some generators never close their q operators, so the stack is kept much
+// deeper, and q operators beyond it are ignored instead of failing the page.
+// A saved state does not include the current path, so the full stack takes
+// under 1 MiB.
 const maxGraphicsStateDepth = 4096
 
 // GraphicsState tracks the current graphics state during parsing.
@@ -539,10 +540,10 @@ func (gp *GraphicsParser) transformPoint(x, y float64) Point {
 // holds maxGraphicsStateDepth states, further q operators are counted and
 // ignored.
 //
-// The current path is not a graphics state parameter (ISO 32000-1 §8.4.1,
-// Tables 52 and 53), so it is not saved: q and Q leave it unchanged.
-// Conforming content cannot use q inside a path object (§8.2, Figure 9), so
-// the path is empty there anyway.
+// The current path is not part of the graphics state and is not saved and
+// restored with it (ISO 32000-2 §8.5.2.1): q and Q leave it unchanged.
+// Conforming content cannot use q inside a path object (ISO 32000-1 §8.2,
+// Figure 9), so the path is empty there anyway.
 //
 // Reference: PDF 1.7 specification, Section 8.4.4 (Graphics State Operators).
 func (gp *GraphicsParser) saveState() {
