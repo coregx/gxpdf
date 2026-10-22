@@ -443,6 +443,9 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 
 	visitedOffsets := make(map[int64]bool)
 	currentOffset := offset
+	// All sections share one entry budget (maxXRefEntries), so a long chain
+	// of sections cannot multiply the per-section work.
+	xrefBudget := maxXRefEntries
 
 	for depth := 0; currentOffset >= 0; depth++ {
 		// Depth limit check
@@ -457,7 +460,7 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 		visitedOffsets[currentOffset] = true
 
 		// Parse single xref section
-		localXRef, localTrailer, err := r.parseSingleXRef(currentOffset)
+		localXRef, localTrailer, err := r.parseSingleXRef(currentOffset, &xrefBudget)
 		if err != nil {
 			return fmt.Errorf("failed to parse xref at offset %d: %w", currentOffset, err)
 		}
@@ -474,7 +477,7 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 		if xrefStmOffset := localTrailer.GetInteger("XRefStm"); xrefStmOffset > 0 {
 			if !visitedOffsets[xrefStmOffset] {
 				visitedOffsets[xrefStmOffset] = true
-				stmXRef, _, err := r.parseSingleXRef(xrefStmOffset)
+				stmXRef, _, err := r.parseSingleXRef(xrefStmOffset, &xrefBudget)
 				if err != nil {
 					return fmt.Errorf("failed to parse /XRefStm at offset %d: %w", xrefStmOffset, err)
 				}
@@ -499,7 +502,8 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 
 // parseSingleXRef parses a single cross-reference section (table or stream)
 // at the given file offset and returns the xref table and trailer dictionary.
-func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) {
+// The entries it declares are taken from xrefBudget.
+func (r *Reader) parseSingleXRef(offset int64, xrefBudget *int) (*XRefTable, *Dictionary, error) {
 	// Adjust offset for any leading whitespace before %PDF- header
 	adjustedOffset := r.adjustOffset(offset)
 
@@ -529,7 +533,7 @@ func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) 
 	}
 
 	if isXRefStream {
-		xrefTable, err := r.parseXRefStream(adjustedOffset)
+		xrefTable, err := r.parseXRefStream(adjustedOffset, xrefBudget)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to parse xref stream: %w", err)
 		}
@@ -538,6 +542,7 @@ func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) 
 
 	// Parse traditional xref table
 	parser := NewParser(r.src)
+	parser.xrefBudget = xrefBudget
 	xrefTable, err := parser.ParseXRef()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse xref table: %w", err)
@@ -554,8 +559,9 @@ func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) 
 //  4. Parsing binary xref entries
 //
 // Reference: PDF 1.7 specification, Section 7.5.8.
-func (r *Reader) parseXRefStream(xrefOffset int64) (*XRefTable, error) {
+func (r *Reader) parseXRefStream(xrefOffset int64, xrefBudget *int) (*XRefTable, error) {
 	parser := NewParser(r.src)
+	parser.xrefBudget = xrefBudget
 	xrefTable, err := parser.ParseXRefStreamWithFileAccess(r.src, xrefOffset)
 	if err != nil {
 		return nil, err

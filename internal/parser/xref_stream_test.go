@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -455,4 +456,34 @@ func testIntegers(values ...int64) *Array {
 		array.Append(NewInteger(value))
 	}
 	return array
+}
+
+func TestParseXRefStreamEntriesSharesEntryBudget(t *testing.T) {
+	section := func(start, count int64) *Dictionary {
+		dict := NewDictionary()
+		dict.Set("W", NewArrayFromSlice([]PdfObject{NewInteger(0), NewInteger(0), NewInteger(0)}))
+		dict.Set("Index", NewArrayFromSlice([]PdfObject{NewInteger(start), NewInteger(count)}))
+		return dict
+	}
+	budget := maxXRefEntries
+	p := &Parser{xrefBudget: &budget}
+	_, err := p.parseXRefStreamEntries(section(0, maxXRefEntries/2), nil)
+	require.NoError(t, err)
+	_, err = p.parseXRefStreamEntries(section(maxXRefEntries/2, maxXRefEntries/2), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0, budget)
+	_, err = p.parseXRefStreamEntries(section(maxXRefEntries, 1), nil)
+	assert.ErrorIs(t, err, ErrResourceLimitExceeded)
+}
+
+func TestParseXRefSubsectionsTakesEntryBudget(t *testing.T) {
+	budget := 2
+	p := NewParser(strings.NewReader("xref\n0 3\n0000000000 65535 f \n0000000010 00000 n \n0000000020 00000 n \ntrailer\n<< /Size 3 >>\n"))
+	p.xrefBudget = &budget
+	_, err := p.ParseXRef()
+	assert.ErrorIs(t, err, ErrResourceLimitExceeded)
+
+	p = NewParser(strings.NewReader("xref\n0 -1\ntrailer\n<< /Size 3 >>\n"))
+	_, err = p.ParseXRef()
+	assert.ErrorContains(t, err, "invalid xref subsection count")
 }

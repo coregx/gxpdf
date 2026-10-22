@@ -465,6 +465,7 @@ in the file may be wrong or hostile. Rules for code that reads documents:
 | Form XObjects (text extraction) | active-call set, parsed-content cache | depth 8, 100,000 invocations per page |
 | Nested arrays/dictionaries (`internal/parser/parser.go`, content operands in `internal/extractor/content_parser.go`) | depth checked on entering each container | 64 nested containers |
 | Object streams (`ParseObjectStream`, `internal/parser/parser.go`) | `/N` checked before it sizes an allocation; offsets in range and non-decreasing | 100,000 objects per stream |
+| Cross-reference sections (`/Prev` and `/XRefStm` chain, `internal/parser/reader.go`) | one entry budget shared by every section, taken before a section builds its entries | 2,000,000 entries per document |
 
 Hostile-document regressions live in `hostile_documents_test.go`; test PDFs
 with arbitrary object graphs are built with `internal/testutil.BuildPDF`.

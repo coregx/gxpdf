@@ -223,6 +223,37 @@ func objectStreamPDF(n, first int, data string) []byte {
 	return buf.Bytes()
 }
 
+// xrefChainPDF assembles a PDF whose newest XRef stream lists the catalog (1),
+// an empty page tree (2) and itself (3) and links through /Prev to one older
+// XRef stream per entry of older, newest first. Each older stream has the
+// given /W and /Index entries and one byte of data.
+func xrefChainPDF(older ...string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n")
+	offsets := []int{0, buf.Len()}
+	buf.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	offsets = append(offsets, buf.Len())
+	buf.WriteString("2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+	prev := ""
+	for i := len(older) - 1; i >= 0; i-- {
+		offset := buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /XRef /Size 4 %s %s /Length 1 >>\nstream\n\x00\nendstream\nendobj\n",
+			10+i, older[i], prev)
+		prev = fmt.Sprintf("/Prev %d", offset)
+	}
+	offsets = append(offsets, buf.Len())
+	// /W [1 4 2]: object 0 is free, objects 1 to 3 are at the offsets above.
+	var entries bytes.Buffer
+	entries.Write([]byte{0, 0, 0, 0, 0, 0xff, 0xff})
+	for _, offset := range offsets[1:] {
+		entries.Write([]byte{1, byte(offset >> 24), byte(offset >> 16), byte(offset >> 8), byte(offset), 0, 0})
+	}
+	fmt.Fprintf(&buf, "3 0 obj\n<< /Type /XRef /Size 4 /W [1 4 2] /Root 1 0 R %s /Length %d >>\nstream\n", prev, entries.Len())
+	buf.Write(entries.Bytes())
+	fmt.Fprintf(&buf, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", offsets[3])
+	return buf.Bytes()
+}
+
 // TestHostileDocumentsRejectedOnOpen covers malformed files that previously
 // crashed the process while being opened. OpenFromBytes must return an error.
 func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
@@ -250,6 +281,17 @@ func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
 		{
 			name:    "object stream /N far larger than its header",
 			pdf:     objectStreamPDF(2_000_000, 4, "1 0 << /Type /Catalog /Pages 2 0 R >>"),
+			wantErr: ErrResourceLimitExceeded,
+		},
+		{
+			// Each section declares 800,000 entries that take no stream data
+			// (zero-width fields); together they exceed the document's budget.
+			name: "XRef streams in a /Prev chain declare too many entries",
+			pdf: xrefChainPDF(
+				"/W [0 0 0] /Index [1000 800000]",
+				"/W [0 0 0] /Index [801000 800000]",
+				"/W [0 0 0] /Index [1601000 800000]",
+			),
 			wantErr: ErrResourceLimitExceeded,
 		},
 		{

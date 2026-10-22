@@ -49,6 +49,10 @@ type Parser struct {
 	current Token
 	peek    Token
 	hasPeek bool
+
+	// xrefBudget is the number of cross-reference entries the sections of
+	// the document being read may still declare (see takeXRefEntries).
+	xrefBudget *int
 }
 
 // NewParser creates a new parser that reads from the given reader.
