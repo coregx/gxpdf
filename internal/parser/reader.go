@@ -855,14 +855,56 @@ func (r *Reader) scanDirection(startOffset int64, pattern []byte, maxSize int, f
 	return obj
 }
 
+// maxObjectStreamDecodeDepth bounds how many object streams may be decoded
+// inside each other. Decoding an object stream resolves its /Filter and
+// /DecodeParms, which may be compressed objects stored in another object
+// stream, whose decoding may in turn need a third one. Writers do not
+// compress those entries, so real files need a level or two. Without a bound
+// a chain of streams, each needing the next one to decode, recursed once per
+// stream, and the work grew with the square of the chain length.
+const maxObjectStreamDecodeDepth = 16
+
+// objectStreamDecodeStackKey is the context key of the innermost
+// objectStreamDecodeFrame.
+type objectStreamDecodeStackKey struct{}
+
+// objectStreamDecodeFrame is an object stream whose decoding is in progress.
+// The frames of one resolution form a linked list from the innermost stream
+// outward, so entering a level does not copy the levels above it.
+type objectStreamDecodeFrame struct {
+	objStmNum int
+	depth     int
+	outer     *objectStreamDecodeFrame
+}
+
+// enterObjectStreamDecode returns ctx with objStmNum pushed onto the stack of
+// object streams being decoded. It fails if objStmNum is already being
+// decoded (its decoding depends on itself) or the stack is full.
+func enterObjectStreamDecode(ctx context.Context, objStmNum int) (context.Context, error) {
+	outer, _ := ctx.Value(objectStreamDecodeStackKey{}).(*objectStreamDecodeFrame)
+	for frame := outer; frame != nil; frame = frame.outer {
+		if frame.objStmNum == objStmNum {
+			return nil, fmt.Errorf("circular decode dependency through ObjStm %d", objStmNum)
+		}
+	}
+	depth := 1
+	if outer != nil {
+		depth = outer.depth + 1
+	}
+	if depth > maxObjectStreamDecodeDepth {
+		return nil, fmt.Errorf("%w: decoding ObjStm %d needs more than %d nested object streams",
+			ErrResourceLimitExceeded, objStmNum, maxObjectStreamDecodeDepth)
+	}
+	frame := &objectStreamDecodeFrame{objStmNum: objStmNum, depth: depth, outer: outer}
+	return context.WithValue(ctx, objectStreamDecodeStackKey{}, frame), nil
+}
+
 // getCompressedObjectWithContext retrieves a compressed object from an Object Stream (PDF 1.5+).
 //
 // Compressed objects are stored in special stream objects (Type /ObjStm) along
 // with other objects for space efficiency.
 //
 // Reference: PDF 1.7 specification, Section 7.5.7 (Object Streams).
-type objectStreamDecodeStackKey struct{}
-
 func (r *Reader) getCompressedObjectWithContext(
 	ctx context.Context,
 	objectNum int,
@@ -872,16 +914,10 @@ func (r *Reader) getCompressedObjectWithContext(
 	// entry.Generation contains the index within that ObjStm
 	objStmNum := int(entry.Offset)
 	objIndex := entry.Generation
-	decodeStack, _ := ctx.Value(objectStreamDecodeStackKey{}).(map[int]struct{})
-	if _, recursive := decodeStack[objStmNum]; recursive {
-		return nil, fmt.Errorf("circular decode dependency through ObjStm %d", objStmNum)
+	ctx, err := enterObjectStreamDecode(ctx, objStmNum)
+	if err != nil {
+		return nil, err
 	}
-	nextDecodeStack := make(map[int]struct{}, len(decodeStack)+1)
-	for number := range decodeStack {
-		nextDecodeStack[number] = struct{}{}
-	}
-	nextDecodeStack[objStmNum] = struct{}{}
-	ctx = context.WithValue(ctx, objectStreamDecodeStackKey{}, nextDecodeStack)
 
 	// Check if we've already parsed this ObjStm (read lock)
 	r.mu.RLock()

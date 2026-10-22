@@ -298,6 +298,74 @@ func xrefChainPDF(older ...string) []byte {
 	return buf.Bytes()
 }
 
+// objectStreamChainPDF assembles a PDF with n object streams (objects 1 to n)
+// that need each other to decode: the /Filter of stream k is object n+k, a
+// null stored in stream k+1. Stream 1 holds the catalog (object 2n), so
+// resolving the catalog decodes the whole chain. Object 2n+1 is an empty page
+// tree and 2n+2 the XRef stream.
+func objectStreamChainPDF(n int) []byte {
+	catalog, pages, xrefObject := 2*n, 2*n+1, 2*n+2
+	offsets := make([]int, 2*n+3)
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n")
+	for k := 1; k <= n; k++ {
+		header := fmt.Sprintf("%d 0 ", n+k-1)
+		body := "null"
+		if k == 1 {
+			header = fmt.Sprintf("%d 0 ", catalog)
+			body = fmt.Sprintf("<< /Type /Catalog /Pages %d 0 R >>", pages)
+		}
+		filter := ""
+		if k < n {
+			filter = fmt.Sprintf(" /Filter %d 0 R", n+k)
+		}
+		offsets[k] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /ObjStm /N 1 /First %d%s /Length %d >>\nstream\n%s%s\nendstream\nendobj\n",
+			k, len(header), filter, len(header)+len(body), header, body)
+	}
+	offsets[pages] = buf.Len()
+	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n", pages)
+	offsets[xrefObject] = buf.Len()
+
+	// /W [1 4 2]: object 0 is free, the streams, the page tree and the XRef
+	// stream are at the offsets recorded above, and object n+k-1 (k >= 2) and
+	// the catalog are entry 0 of streams k and 1.
+	var entries bytes.Buffer
+	entry := func(kind byte, field2, field3 int) {
+		entries.Write([]byte{kind, byte(field2 >> 24), byte(field2 >> 16), byte(field2 >> 8), byte(field2),
+			byte(field3 >> 8), byte(field3)})
+	}
+	entry(0, 0, 0xffff)
+	for object := 1; object < len(offsets); object++ {
+		switch {
+		case object > n && object < catalog:
+			entry(2, object-n+1, 0)
+		case object == catalog:
+			entry(2, 1, 0)
+		default:
+			entry(1, offsets[object], 0)
+		}
+	}
+	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root %d 0 R /Length %d >>\nstream\n",
+		xrefObject, len(offsets), catalog, entries.Len())
+	buf.Write(entries.Bytes())
+	fmt.Fprintf(&buf, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", offsets[xrefObject])
+	return buf.Bytes()
+}
+
+// TestObjectStreamChainWithinLimitOpens checks that a short chain of object
+// streams that need each other to decode still opens.
+func TestObjectStreamChainWithinLimitOpens(t *testing.T) {
+	doc, err := OpenFromBytes(objectStreamChainPDF(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer doc.Close()
+	if got := doc.PageCount(); got != 0 {
+		t.Fatalf("PageCount() = %d, want 0", got)
+	}
+}
+
 // TestHostileDocumentsRejectedOnOpen covers malformed files that previously
 // crashed the process while being opened. OpenFromBytes must return an error.
 func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
@@ -341,6 +409,13 @@ func TestHostileDocumentsRejectedOnOpen(t *testing.T) {
 		{
 			name: "object stream offsets decrease",
 			pdf:  objectStreamPDF(2, 8, "1 5 9 0 null << /Type /Catalog /Pages 2 0 R >>"),
+		},
+		{
+			// Each stream needs the next one to decode. The work grew with the
+			// square of the chain length: 30,000 streams in 3.6 MB took 13 GiB.
+			name:    "chain of object streams that need each other to decode",
+			pdf:     objectStreamChainPDF(1_000),
+			wantErr: ErrResourceLimitExceeded,
 		},
 	}
 
