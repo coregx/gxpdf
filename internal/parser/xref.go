@@ -268,6 +268,12 @@ func (p *Parser) parseXRefSubsections(table *XRefTable) error {
 				p.current.Value, p.current.Line, p.current.Column, err)
 		}
 		_ = p.advance()
+		if count < 0 {
+			return fmt.Errorf("invalid xref subsection count %d", count)
+		}
+		if err := p.takeXRefEntries(count); err != nil {
+			return err
+		}
 
 		// Parse entries for this subsection
 		for i := 0; i < count; i++ {
@@ -792,6 +798,40 @@ func abs(x int) int {
 	return x
 }
 
+// maxXRefEntries bounds the cross-reference entries one document may declare
+// in total, across every section of its /Prev and /XRefStm chain. An entry of
+// an XRef stream with zero-width fields takes no data and one with narrow
+// fields compresses to almost nothing, so neither the file size nor a
+// per-section limit bounds the table: a chain of sections could each declare
+// the maximum. The budget is twice the object count pdfium accepts (1<<20),
+// so a document at that limit can still list every object in two sections
+// (a linearized file or one with a full-table update); the merged table then
+// takes about 140 MiB.
+const maxXRefEntries = 2_000_000
+
+// errXRefEntryBudget reports that the cross-reference sections of one
+// document declare more than maxXRefEntries entries.
+var errXRefEntryBudget = fmt.Errorf("%w: cross-reference sections declare more than %d entries",
+	ErrResourceLimitExceeded, maxXRefEntries)
+
+// takeXRefEntries reserves n entries from the cross-reference entry budget
+// before a section builds them. The parsers that read the sections of one
+// document share the budget through xrefBudget; a parser without one checks
+// each section against maxXRefEntries on its own.
+func (p *Parser) takeXRefEntries(n int) error {
+	if p.xrefBudget == nil {
+		if n > maxXRefEntries {
+			return errXRefEntryBudget
+		}
+		return nil
+	}
+	if n > *p.xrefBudget {
+		return errXRefEntryBudget
+	}
+	*p.xrefBudget -= n
+	return nil
+}
+
 // xrefStreamWidths reads the three /W field widths. Each must be an integer
 // from 0 to 8: a wider field does not fit in an int64.
 func xrefStreamWidths(wObj PdfObject) ([3]int, error) {
@@ -852,7 +892,7 @@ func xrefStreamEntryCount(index []int) error {
 	for i := 1; i < len(index); i += 2 {
 		total += int64(index[i])
 		if total > maxXRefStreamEntries {
-			return fmt.Errorf("xref stream declares more than %d entries", maxXRefStreamEntries)
+			return fmt.Errorf("%w: xref stream declares more than %d entries", ErrResourceLimitExceeded, maxXRefStreamEntries)
 		}
 	}
 	return nil
@@ -903,12 +943,29 @@ func (p *Parser) parseXRefStreamEntries(dict *Dictionary, data []byte) (*XRefTab
 			return nil, fmt.Errorf("xref stream missing or invalid /Size")
 		}
 		if size > maxXRefStreamEntries {
-			return nil, fmt.Errorf("xref stream declares more than %d entries", maxXRefStreamEntries)
+			return nil, fmt.Errorf("%w: xref stream declares more than %d entries", ErrResourceLimitExceeded, maxXRefStreamEntries)
 		}
 		index = []int{0, int(size)}
 	}
 	if err := xrefStreamEntryCount(index); err != nil {
 		return nil, err
+	}
+
+	// Reserve the declared entries from the document's budget before building
+	// the table: the per-stream cap above does not bound a /Prev or /XRefStm
+	// chain of streams. Also require the data to hold every declared entry.
+	// All-zero widths are allowed (each entry then takes the defaults) but
+	// consume no data, so only the caps limit them.
+	total := 0
+	for i := 1; i < len(index); i += 2 {
+		total += index[i]
+	}
+	if err := p.takeXRefEntries(total); err != nil {
+		return nil, err
+	}
+	if entrySize > 0 && total > len(data)/entrySize {
+		return nil, fmt.Errorf("xref stream data truncated: %d entries of %d bytes need more than %d bytes",
+			total, entrySize, len(data))
 	}
 
 	// Parse entries
