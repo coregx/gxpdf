@@ -1,6 +1,7 @@
 package extractor
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -84,6 +85,9 @@ func TestCellExtractor_IndexMatchesLinearScan(t *testing.T) {
 				y += float64(5 + rng.IntN(20))
 				rows = append(rows, y)
 			}
+			if rng.IntN(10) == 0 {
+				rows[rng.IntN(len(rows))] = []float64{math.NaN(), math.Inf(1), math.Inf(-1)}[rng.IntN(3)]
+			}
 			ce.WithGridRows(rows)
 		}
 		for search := range 20 {
@@ -91,6 +95,9 @@ func TestCellExtractor_IndexMatchesLinearScan(t *testing.T) {
 				float64(rng.IntN(50)-5), float64(rng.IntN(50)-5))
 			if rng.IntN(30) == 0 {
 				bounds.Height = math.NaN()
+			}
+			if rng.IntN(30) == 0 {
+				bounds.X = []float64{math.NaN(), math.Inf(-1)}[rng.IntN(2)]
 			}
 			want := linearElementsInBounds(ce, bounds)
 			got := ce.FindElementsInBounds(bounds)
@@ -109,12 +116,23 @@ func TestCellExtractor_IndexMatchesLinearScan(t *testing.T) {
 	}
 }
 
-// TestCellExtractor_SearchesScaleWithTheCell searches every cell of a
-// 400 x 100 grid holding one element each. Reading every element per search
-// took 52 s on a workstation; with the index the test takes half a second.
+// TestCellExtractor_SearchesScaleWithTheCell searches every cell of grids of
+// 40,000 cells holding one element each: 400 x 100, one row and one column.
+// Reading every element per search took 52 s for the first on a
+// workstation; an index by center Y alone read the whole row per search
+// in the second and took 116 s.
 // The limit is a hang guard with a wide margin, not a benchmark.
 func TestCellExtractor_SearchesScaleWithTheCell(t *testing.T) {
-	const rows, cols = 400, 100
+	for _, shape := range []struct{ rows, cols int }{{400, 100}, {1, 40_000}, {40_000, 1}} {
+		t.Run(fmt.Sprintf("%d x %d", shape.rows, shape.cols), func(t *testing.T) {
+			searchEveryCell(t, shape.rows, shape.cols)
+		})
+	}
+}
+
+// searchEveryCell extracts every cell of a rows x cols grid holding one
+// element each and fails if that takes longer than a hang would.
+func searchEveryCell(t *testing.T, rows, cols int) {
 	elements := make([]*TextElement, 0, rows*cols)
 	for r := range rows {
 		for c := range cols {
@@ -132,5 +150,63 @@ func TestCellExtractor_SearchesScaleWithTheCell(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Fatalf("%d cell searches took %v", rows*cols, elapsed)
+	}
+}
+
+// TestCenterIndex_MatchesFullScan compares centerIndex.within with a test of
+// every element, over random centers and rectangles with NaN and infinite
+// values.
+func TestCenterIndex_MatchesFullScan(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11, 12))
+	value := func() float64 {
+		switch rng.IntN(25) {
+		case 0:
+			return math.NaN()
+		case 1:
+			return math.Inf(1 - 2*rng.IntN(2))
+		}
+		return float64(rng.IntN(60))
+	}
+	found := 0
+	for round := range 3000 {
+		elements := make([]*TextElement, rng.IntN(70))
+		for i := range elements {
+			elements[i] = &TextElement{X: value(), Y: value(), Width: float64(rng.IntN(3)), Height: float64(rng.IntN(3))}
+		}
+		ix := newCenterIndex(elements)
+		for range 10 {
+			minX, maxX, minY, maxY := value(), value(), value(), value()
+			var want []int
+			for i, e := range elements {
+				x, y := e.CenterX(), e.CenterY()
+				if x >= minX && x <= maxX && y >= minY && y <= maxY {
+					want = append(want, i)
+				}
+			}
+			if got := ix.within(minX, maxX, minY, maxY); !slices.Equal(got, want) {
+				t.Fatalf("round %d: within(%v, %v, %v, %v) = %v, want %v", round, minX, maxX, minY, maxY, got, want)
+			}
+			found += len(want)
+		}
+	}
+	if found < 20000 {
+		t.Fatalf("only %d elements found in all rounds", found)
+	}
+}
+
+// TestCellExtractor_ContinuationWithNaNGridRow covers a grid whose first row
+// is NaN: the band of the cell then has no lower bound, and a continuation
+// line below the band's top is still added.
+func TestCellExtractor_ContinuationWithNaNGridRow(t *testing.T) {
+	first := &TextElement{Text: "1,", X: 4, Y: 5, Width: 2, Height: 2, FontName: "F1", FontSize: 8}
+	next := &TextElement{Text: "2", X: 4, Y: 15, Width: 2, Height: 2, FontName: "F1", FontSize: 8}
+	ce := NewCellExtractor([]*TextElement{first, next}).WithGridRows([]float64{math.NaN(), 10, 20})
+	bounds := NewRectangle(0, 5, 10, 2)
+	want := []*TextElement{first, next}
+	if got := linearElementsInBounds(ce, bounds); !slices.Equal(got, want) {
+		t.Fatalf("full scan found %v, want %v", got, want)
+	}
+	if got := ce.FindElementsInBounds(bounds); !slices.Equal(got, want) {
+		t.Fatalf("FindElementsInBounds = %v, want %v", got, want)
 	}
 }

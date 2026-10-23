@@ -2,7 +2,6 @@
 package extractor
 
 import (
-	"cmp"
 	"math"
 	"slices"
 	"sort"
@@ -20,18 +19,11 @@ import (
 type CellExtractor struct {
 	textElements []*TextElement
 	assigned     map[*TextElement]bool
-	// byCenterY holds the indexes of textElements ordered by the elements'
-	// center Y, and centerY those center Y values in the same order. A search
-	// reads only the elements whose center Y falls in the bounds instead of
-	// every element of the page: a table has a cell for about every few
-	// elements, so scanning all of them per cell was quadratic in the page.
-	// Built on the first search. The elements whose center Y is NaN are kept
-	// apart in nanCenterY: no bounds contain them, but the continuation
-	// search does not filter them out by Y.
-	byCenterY  []int
-	centerY    []float64
-	nanCenterY []int
-	indexed    bool
+	// centers indexes textElements by center point, so a search reads only
+	// the elements in its bounds instead of every element of the page: a
+	// table has a cell for about every few elements, so scanning all of them
+	// per cell was quadratic in the page. Built on the first search.
+	centers *centerIndex
 	// gridRows stores Y coordinates of grid row boundaries (sorted ascending).
 	// Used for grid-aware visual grouping: elements are only grouped if
 	// they don't cross a grid row boundary. This prevents grouping sections
@@ -111,7 +103,7 @@ func (ce *CellExtractor) FindElementsInBounds(bounds Rectangle) []*TextElement {
 		bounds.Height+2*CellBoundsPadding,
 	)
 
-	for _, i := range ce.elementsWithCenterY(expanded.Y, expanded.Top()) {
+	for _, i := range ce.index().within(expanded.X, expanded.Right(), expanded.Y, expanded.Top()) {
 		elem := ce.textElements[i]
 		if ce.assigned[elem] {
 			continue
@@ -134,44 +126,21 @@ func (ce *CellExtractor) FindElementsInBounds(bounds Rectangle) []*TextElement {
 	return result
 }
 
-// elementsWithCenterY returns the indexes of the text elements whose center Y
-// lies in [minY, maxY], in their order in textElements.
-func (ce *CellExtractor) elementsWithCenterY(minY, maxY float64) []int {
-	if !ce.indexed {
-		ce.indexByCenterY()
+// index returns the center index of textElements, building it on first use.
+func (ce *CellExtractor) index() *centerIndex {
+	if ce.centers == nil {
+		ce.centers = newCenterIndex(ce.textElements)
 	}
-	lo := sort.SearchFloat64s(ce.centerY, minY)
-	hi := sort.Search(len(ce.centerY), func(i int) bool { return ce.centerY[i] > maxY })
-	if lo >= hi {
-		return nil
-	}
-	found := slices.Clone(ce.byCenterY[lo:hi])
-	slices.Sort(found)
-	return found
+	return ce.centers
 }
 
-// indexByCenterY builds byCenterY, centerY and nanCenterY.
-func (ce *CellExtractor) indexByCenterY() {
-	ce.indexed = true
-	type entry struct {
-		index   int
-		centerY float64
+// orInf returns v, or inf when v is NaN. A NaN bound filters nothing in the
+// continuation search's comparisons, as an infinite one does in a range.
+func orInf(v, inf float64) float64 {
+	if math.IsNaN(v) {
+		return inf
 	}
-	entries := make([]entry, 0, len(ce.textElements))
-	for i, elem := range ce.textElements {
-		if y := elem.CenterY(); math.IsNaN(y) {
-			ce.nanCenterY = append(ce.nanCenterY, i)
-		} else {
-			entries = append(entries, entry{index: i, centerY: y})
-		}
-	}
-	slices.SortFunc(entries, func(a, b entry) int { return cmp.Compare(a.centerY, b.centerY) })
-	ce.byCenterY = make([]int, len(entries))
-	ce.centerY = make([]float64, len(entries))
-	for i, e := range entries {
-		ce.byCenterY[i] = e.index
-		ce.centerY[i] = e.centerY
-	}
+	return v
 }
 
 // expandWithContinuations adds text elements that are visually connected
@@ -187,10 +156,15 @@ func (ce *CellExtractor) expandWithContinuations(found []*TextElement, bounds Re
 	gridBandMin, gridBandMax := ce.findGridBand(bounds.Y, bounds.Y+bounds.Height)
 
 	var added []*TextElement
-	candidates := ce.elementsWithCenterY(gridBandMin, gridBandMax)
-	if len(ce.nanCenterY) > 0 {
-		// The Y test below lets a NaN center Y through.
-		candidates = append(candidates, ce.nanCenterY...)
+	// The tests below let a NaN center or band bound through, so the elements
+	// with a NaN center are candidates too, and a NaN band bound searches
+	// without that bound. The X bounds are numbers: found holds an element,
+	// which no NaN X bound would have let FindElementsInBounds find.
+	ix := ce.index()
+	candidates := ix.within(bounds.X-1, bounds.X+bounds.Width+1,
+		orInf(gridBandMin, math.Inf(-1)), orInf(gridBandMax, math.Inf(1)))
+	if len(ix.nan) > 0 {
+		candidates = append(candidates, ix.nan...)
 		slices.Sort(candidates)
 	}
 	for _, i := range candidates {
