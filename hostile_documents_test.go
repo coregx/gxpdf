@@ -242,6 +242,41 @@ func TestHostileDocuments(t *testing.T) {
 			},
 		},
 		{
+			// 1,001 horizontal and 1,001 vertical lines cross a million times
+			// in 87 KB. Comparing every intersection with every other one ran
+			// for hours; table detection now stops at the intersection limit.
+			name:    "ruling lines that cross a million times",
+			objects: ruledGridPage(1000),
+			check: func(t *testing.T, doc *Document) {
+				for _, method := range []ExtractionMethod{MethodLattice, MethodAuto} {
+					opts := DefaultExtractionOptions()
+					opts.Method = method
+					if _, err := doc.ExtractTablesWithOptions(opts); !errors.Is(err, ErrResourceLimitExceeded) {
+						t.Errorf("ExtractTablesWithOptions(%v) error = %v, want ErrResourceLimitExceeded", method, err)
+					}
+				}
+				if _, err := doc.ExtractTextFromPage(1); err != nil {
+					t.Errorf("ExtractTextFromPage: %v", err)
+				}
+			},
+		},
+		{
+			// A ruled table of 200 x 200 cells is within the limits.
+			name:    "ruled table of 40,000 cells",
+			objects: ruledGridPage(200),
+			check: func(t *testing.T, doc *Document) {
+				opts := DefaultExtractionOptions()
+				opts.Method = MethodLattice
+				tables, err := doc.ExtractTablesWithOptions(opts)
+				if err != nil {
+					t.Fatalf("ExtractTablesWithOptions: %v", err)
+				}
+				if len(tables) != 1 || tables[0].RowCount() != 200 || tables[0].ColumnCount() != 200 {
+					t.Fatalf("tables = %d, want one table of 200 x 200 cells", len(tables))
+				}
+			},
+		},
+		{
 			name:    "exponential Form XObject graph",
 			objects: formBomb(),
 			check: func(t *testing.T, doc *Document) {
@@ -272,6 +307,26 @@ func TestHostileDocuments(t *testing.T) {
 				t.Fatalf("check still running after %v - that is a hang, not slowness", hostileCheckWait)
 			}
 		})
+	}
+}
+
+// ruledGridPage returns the objects of a one-page PDF ruled into n x n cells
+// of 4 points by n+1 horizontal and n+1 vertical lines, with a word of text in
+// the first cell.
+func ruledGridPage(n int) []string {
+	var content strings.Builder
+	size := n * 4
+	for i := 0; i <= n; i++ {
+		p := i * 4
+		fmt.Fprintf(&content, "0 %d m %d %d l S\n%d 0 m %d %d l S\n", p, size, p, p, p, size)
+	}
+	content.WriteString("BT /F1 2 Tf 0.5 1 Td (A) Tj ET\n")
+	return []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>", size, size),
+		testutil.Stream("", content.String()),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
 	}
 }
 
