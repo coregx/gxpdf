@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"runtime"
 	"strings"
 	"testing"
@@ -277,6 +279,32 @@ func TestHostileDocuments(t *testing.T) {
 			},
 		},
 		{
+			// The image dictionary says 16 x 16, the JPEG's own header 12,000 x
+			// 12,000: decoding allocated the image the header claims, 206 MB
+			// here and gigabytes for a header of 65,535 x 65,535.
+			name: "JPEG whose header claims a huge image",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>",
+				testutil.Stream("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+					string(jpegWithHeaderSize(t, 12000, 12000))),
+				testutil.Stream("", "q 16 0 0 16 0 0 cm /Im1 Do Q"),
+			},
+			check: func(t *testing.T, doc *Document) {
+				images, err := doc.GetImagesWithError()
+				if err != nil || len(images) != 1 {
+					t.Fatalf("GetImagesWithError = %d images, %v; want one image", len(images), err)
+				}
+				if _, err := images[0].ToGoImage(); !errors.Is(err, ErrResourceLimitExceeded) {
+					t.Errorf("ToGoImage error = %v, want ErrResourceLimitExceeded", err)
+				}
+				if err := images[0].SaveToFile(t.TempDir() + "/image.png"); !errors.Is(err, ErrResourceLimitExceeded) {
+					t.Errorf("SaveToFile error = %v, want ErrResourceLimitExceeded", err)
+				}
+			},
+		},
+		{
 			name:    "exponential Form XObject graph",
 			objects: formBomb(),
 			check: func(t *testing.T, doc *Document) {
@@ -308,6 +336,25 @@ func TestHostileDocuments(t *testing.T) {
 			}
 		})
 	}
+}
+
+// jpegWithHeaderSize encodes a 16 x 16 JPEG and rewrites the size in its frame
+// header to width x height.
+func jpegWithHeaderSize(t *testing.T, width, height int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 16, 16)), nil); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	sof := bytes.Index(data, []byte{0xFF, 0xC0})
+	if sof < 0 {
+		t.Fatal("no baseline frame header")
+	}
+	// Marker, length (2), precision (1), height (2), width (2).
+	data[sof+5], data[sof+6] = byte(height>>8), byte(height)
+	data[sof+7], data[sof+8] = byte(width>>8), byte(width)
+	return data
 }
 
 // ruledGridPage returns the objects of a one-page PDF ruled into n x n cells
