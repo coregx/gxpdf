@@ -1019,9 +1019,17 @@ func (r *Reader) getCompressedObjectWithContext(
 	// Cache the parsed objects.
 	r.objStmCache[objStmNum] = objStmObjects
 
-	// Also cache each individual object in objectCache
+	// Also cache the stream's objects in objectCache, but only those that the
+	// cross-reference table places in this stream. A stream may hold objects
+	// that a later update replaced, or numbers the table gives to objects
+	// elsewhere; caching them would make GetObject return them instead of the
+	// objects the table names, depending on which object was read first.
+	// pdf.js (XRef.fetchCompressed) caches by the same rule.
 	for objNum, obj := range objStmObjects {
-		r.objectCache[objNum] = obj
+		if entry, ok := r.xrefTable.GetEntry(objNum); ok &&
+			entry.Type == XRefEntryCompressed && int(entry.Offset) == objStmNum {
+			r.objectCache[objNum] = obj
+		}
 	}
 
 	// Return the requested object

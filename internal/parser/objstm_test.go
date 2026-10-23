@@ -640,3 +640,68 @@ func TestParseObjectStream_HugeCountDoesNotPreallocate(t *testing.T) {
 		t.Fatalf("ParseObjectStream allocated %d bytes for an empty stream", delta)
 	}
 }
+
+// objectStreamShadowReader returns a reader whose object stream 1 holds
+// objects 4, 5 and 99. The cross-reference table places only object 4 in
+// that stream: object 5 was replaced by an uncompressed object, as an
+// incremental update does, and object 99 is not in the table at all.
+func objectStreamShadowReader() *Reader {
+	header := "4 0 5 7 99 15 "
+	content := header + "(four) (stale) (extra)"
+	var source bytes.Buffer
+	fmt.Fprintf(&source, "1 0 obj\n<< /Type /ObjStm /N 3 /First %d /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+		len(header), len(content), content)
+	replacementOffset := int64(source.Len())
+	source.WriteString("5 0 obj\n(current)\nendobj\n")
+
+	xref := NewXRefTable()
+	xref.AddEntry(NewXRefEntry(1, XRefEntryInUse, 0, 0))
+	xref.AddEntry(NewXRefEntry(4, XRefEntryCompressed, 1, 0))
+	xref.AddEntry(NewXRefEntry(5, XRefEntryInUse, replacementOffset, 0))
+	data := source.Bytes()
+	return &Reader{
+		src:         bytes.NewReader(data),
+		fileSize:    int64(len(data)),
+		xrefTable:   xref,
+		objectCache: make(map[int]PdfObject),
+		objStmCache: make(map[int]map[int]PdfObject),
+	}
+}
+
+// TestObjectStreamDoesNotShadowCrossReferences reads objects in different
+// orders: an object that an object stream holds but the cross-reference table
+// places elsewhere, or not at all, is never returned from that stream.
+func TestObjectStreamDoesNotShadowCrossReferences(t *testing.T) {
+	tests := []struct {
+		name  string
+		reads []int
+		want  string // the value of the last object read; "" when it must fail
+	}{
+		{name: "compressed object", reads: []int{4}, want: "four"},
+		{name: "replaced object after its stream", reads: []int{4, 5}, want: "current"},
+		{name: "replaced object read again after its stream", reads: []int{5, 4, 5}, want: "current"},
+		{name: "object missing from the table after its stream", reads: []int{4, 99}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := objectStreamShadowReader()
+			var object PdfObject
+			var err error
+			for _, number := range tt.reads {
+				object, err = reader.GetObject(number)
+			}
+			if tt.want == "" {
+				if err == nil {
+					t.Fatalf("object %d = %v, want an error", tt.reads[len(tt.reads)-1], object)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, ok := object.(*String); !ok || s.Value() != tt.want {
+				t.Fatalf("object %d = %v, want (%s)", tt.reads[len(tt.reads)-1], object, tt.want)
+			}
+		})
+	}
+}
