@@ -705,3 +705,130 @@ func TestObjectStreamDoesNotShadowCrossReferences(t *testing.T) {
 		})
 	}
 }
+
+// seekCountingSource counts the seeks of a reader's source and calls onSeek,
+// when set, on each of them.
+type seekCountingSource struct {
+	io.ReadSeeker
+	seeks  int
+	onSeek func()
+}
+
+func (s *seekCountingSource) Seek(offset int64, whence int) (int64, error) {
+	s.seeks++
+	if s.onSeek != nil {
+		s.onSeek()
+	}
+	return s.ReadSeeker.Seek(offset, whence)
+}
+
+// objectStreamFailureReader returns a reader over object stream 1, which
+// holds objects 2 to objects+1, and a reader source that counts seeks. When
+// broken, the stream names a filter that does not exist.
+func objectStreamFailureReader(objects int, broken bool) (*Reader, *seekCountingSource) {
+	var header, body strings.Builder
+	for i := range objects {
+		fmt.Fprintf(&header, "%d %d ", i+2, body.Len())
+		body.WriteString("null ")
+	}
+	content := header.String() + body.String()
+	filter := ""
+	if broken {
+		filter = " /Filter /NoSuchFilter"
+	}
+	data := fmt.Appendf(nil, "1 0 obj\n<< /Type /ObjStm /N %d /First %d%s /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+		objects, header.Len(), filter, len(content), content)
+
+	xref := NewXRefTable()
+	xref.AddEntry(NewXRefEntry(1, XRefEntryInUse, 0, 0))
+	for i := range objects {
+		xref.AddEntry(NewXRefEntry(i+2, XRefEntryCompressed, 1, i))
+	}
+	source := &seekCountingSource{ReadSeeker: bytes.NewReader(data)}
+	return &Reader{
+		src:         source,
+		fileSize:    int64(len(data)),
+		xrefTable:   xref,
+		objectCache: make(map[int]PdfObject),
+		objStmCache: make(map[int]map[int]PdfObject),
+	}, source
+}
+
+// TestObjectStreamFailureIsRecorded reads every object of an object stream
+// that cannot be decoded: the stream is read once, not once per object.
+func TestObjectStreamFailureIsRecorded(t *testing.T) {
+	const objects = 1000
+	reader, source := objectStreamFailureReader(objects, true)
+	var first error
+	for number := 2; number <= objects+1; number++ {
+		_, err := reader.GetObject(number)
+		if err == nil {
+			t.Fatalf("object %d: want an error", number)
+		}
+		if first == nil {
+			first = err
+		} else if err.Error() != first.Error() {
+			t.Fatalf("object %d: error %q, want the first error %q", number, err, first)
+		}
+	}
+	if source.seeks != 1 {
+		t.Fatalf("object stream read %d times for %d objects, want once", source.seeks, objects)
+	}
+
+	t.Run("readable stream", func(t *testing.T) {
+		reader, source := objectStreamFailureReader(objects, false)
+		for number := 2; number <= objects+1; number++ {
+			object, err := reader.GetObject(number)
+			if err != nil {
+				t.Fatalf("object %d: %v", number, err)
+			}
+			if _, ok := object.(*Null); !ok {
+				t.Fatalf("object %d = %#v, want null", number, object)
+			}
+		}
+		if source.seeks != 1 {
+			t.Fatalf("object stream read %d times for %d objects, want once", source.seeks, objects)
+		}
+	})
+}
+
+// TestObjectStreamCancelledLoadIsNotRecorded cancels the context while an
+// object stream loads: the next read with a live context loads it.
+func TestObjectStreamCancelledLoadIsNotRecorded(t *testing.T) {
+	reader, source := objectStreamFailureReader(1, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	source.onSeek = cancel
+	if _, err := reader.GetObjectWithContext(ctx, 2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	source.onSeek = nil
+	object, err := reader.GetObject(2)
+	if err != nil {
+		t.Fatalf("after cancellation: %v", err)
+	}
+	if _, ok := object.(*Null); !ok {
+		t.Fatalf("object = %#v, want null", object)
+	}
+}
+
+// TestObjectStreamDepthFailureHoldsOnlyFromItsDepth reads a chain of object
+// streams one longer than maxObjectStreamDecodeDepth. From its first stream
+// the chain is too deep; from its second it fits, though the second stream
+// already failed once, entered from the first.
+func TestObjectStreamDepthFailureHoldsOnlyFromItsDepth(t *testing.T) {
+	const n = maxObjectStreamDecodeDepth + 1
+	reader := objectStreamChainReader(n)
+	for range 2 {
+		if _, err := reader.GetObject(objectStreamChainTarget(n)); !errors.Is(err, ErrResourceLimitExceeded) {
+			t.Fatalf("target: error = %v, want ErrResourceLimitExceeded", err)
+		}
+	}
+	// Object n+1 is the only object of the second stream.
+	object, err := reader.GetObject(n + 1)
+	if err != nil {
+		t.Fatalf("object of the second stream: %v", err)
+	}
+	if _, ok := object.(*Null); !ok {
+		t.Fatalf("object of the second stream = %#v, want null", object)
+	}
+}
