@@ -289,20 +289,37 @@ func mergeAdjacentElements(elements []*TextElement) []*TextElement {
 
 	merged := make([]*TextElement, 0, len(elements))
 	current := elements[0]
+	// texts holds the texts of the run that current covers once it has more
+	// than one element. They are joined once, when the run is committed:
+	// joining at every merge copied the run so far each time, which is
+	// quadratic in the length of the run, and one run may hold every glyph of
+	// a page.
+	var texts []string
+	commit := func() {
+		if len(texts) > 0 {
+			current.Text = strings.Join(texts, "")
+			texts = texts[:0]
+		}
+		merged = append(merged, current)
+	}
 
 	for _, next := range elements[1:] {
 		// Determine whether 'next' should be merged into 'current'.
 		if canMerge(current, next) {
+			if len(texts) == 0 {
+				texts = append(texts, current.Text)
+			}
+			texts = append(texts, next.Text)
 			current = mergedTextRun(current, next)
 		} else {
 			// Word boundary — commit the current run and start a new one.
-			merged = append(merged, current)
+			commit()
 			current = next
 		}
 	}
 
 	// Commit the last run.
-	merged = append(merged, current)
+	commit()
 	return merged
 }
 
@@ -365,14 +382,16 @@ func canMerge(a, b *TextElement) bool {
 	return gap <= threshold
 }
 
+// mergedTextRun returns the run of a followed by b without its text, which
+// mergeAdjacentElements sets when the run ends. canMerge reads only the
+// geometry and the font of a run.
 func mergedTextRun(a, b *TextElement) *TextElement {
 	minX := math.Min(a.Left(), b.Left())
 	minY := math.Min(a.Bottom(), b.Bottom())
 	maxX := math.Max(a.Right(), b.Right())
 	maxY := math.Max(a.Top(), b.Top())
 	merged := &TextElement{
-		Text: a.Text + b.Text,
-		X:    minX, Y: minY, Width: maxX - minX, Height: maxY - minY,
+		X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY,
 		FontName: a.FontName, FontSize: a.FontSize,
 		preciseWidth: a.preciseWidth && b.preciseWidth,
 	}
