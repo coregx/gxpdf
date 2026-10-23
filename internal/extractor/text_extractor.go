@@ -61,6 +61,22 @@ const maxXObjectDepth = 8
 // invocations are cheap because parsed Form content is cached per page.
 const maxFormInvocationsPerPage = 100_000
 
+// maxFormOperatorsPerPage bounds the operators run inside Form XObjects on one
+// page, across all invocations. maxFormInvocationsPerPage bounds how often
+// Forms run, not what a run costs: a Form of a few thousand operators,
+// reached through a few nested Forms that each invoke the next ten times,
+// runs its operators up to that many times from a file of a few kilobytes.
+// Across the reference corpus (898 files, 4,666 pages) a page runs at most
+// 105,680 operators in Forms.
+const maxFormOperatorsPerPage = 10_000_000
+
+// maxTextElementsPerPage bounds the text runs extracted from one page. The
+// decode limit lets a content stream reach 64 MiB, room for over ten million
+// text-showing operators, and every run is kept in memory with its geometry
+// until the page is done. Across the reference corpus a page has at most
+// 36,845 runs.
+const maxTextElementsPerPage = 500_000
+
 // ErrResourceLimitExceeded is returned when content exceeds a processing
 // limit that protects against maliciously crafted or corrupted documents. It
 // is parser.ErrResourceLimitExceeded, so parser and extractor limits share one
@@ -116,6 +132,13 @@ type TextExtractor struct {
 	formOperators map[*parser.Stream][]*Operator
 	// formInvocations counts Form invocations; see maxFormInvocationsPerPage.
 	formInvocations int
+	// formOperatorsRun counts operators run inside Forms; see
+	// maxFormOperatorsPerPage.
+	formOperatorsRun int
+	// formOperatorLimit and textElementLimit replace maxFormOperatorsPerPage
+	// and maxTextElementsPerPage when nonzero, so tests can reach them.
+	formOperatorLimit int
+	textElementLimit  int
 	// cycleLogged ensures a cyclic Form graph is logged once per page.
 	cycleLogged bool
 	// limitErr is set when a processing limit is hit; processing of the page
@@ -206,6 +229,7 @@ func (te *TextExtractor) ExtractFromPage(pageNum int) ([]*TextElement, error) {
 	te.activeForms = make(map[*parser.Stream]struct{})
 	te.formOperators = make(map[*parser.Stream][]*Operator)
 	te.formInvocations = 0
+	te.formOperatorsRun = 0
 	te.cycleLogged = false
 	te.limitErr = nil
 
@@ -773,7 +797,11 @@ func (te *TextExtractor) processOperator(op *Operator) {
 // This creates a TextElement with the current position from the text matrix.
 // The text is decoded from glyph bytes to Unicode using the current font's CMap/encoding.
 func (te *TextExtractor) addTextBytes(glyphBytes []byte) {
-	if len(glyphBytes) == 0 {
+	if len(glyphBytes) == 0 || te.limitErr != nil {
+		return
+	}
+	if limit := limitOrDefault(te.textElementLimit, maxTextElementsPerPage); len(te.elements) >= limit {
+		te.limitErr = fmt.Errorf("%w: more than %d text runs on the page", ErrResourceLimitExceeded, limit)
 		return
 	}
 
@@ -902,8 +930,9 @@ func (te *TextExtractor) processTextArray(arr *parser.Array) {
 // Bounds (the Form graph is untrusted input):
 //   - cycles: a Form that is already executing is not re-entered;
 //   - nesting: at most maxXObjectDepth levels;
-//   - total work: at most maxFormInvocationsPerPage invocations per page,
-//     after which te.limitErr is set and processing of the page stops.
+//   - total work: at most maxFormInvocationsPerPage invocations and
+//     maxFormOperatorsPerPage operators run in Forms per page, after which
+//     te.limitErr is set and processing of the page stops.
 //
 // Reference: PDF 1.7 specification, Section 8.8.1 (Form XObjects).
 //
@@ -1011,8 +1040,24 @@ func (te *TextExtractor) processOperators(operators []*Operator) {
 		if te.limitErr != nil || ctx.Err() != nil {
 			return
 		}
+		if te.xobjectDepth > 0 {
+			te.formOperatorsRun++
+			if limit := limitOrDefault(te.formOperatorLimit, maxFormOperatorsPerPage); te.formOperatorsRun > limit {
+				te.limitErr = fmt.Errorf("%w: more than %d operators run in Form XObjects",
+					ErrResourceLimitExceeded, limit)
+				return
+			}
+		}
 		te.processOperator(op)
 	}
+}
+
+// limitOrDefault returns limit, or def when limit is zero.
+func limitOrDefault(limit, def int) int {
+	if limit == 0 {
+		return def
+	}
+	return limit
 }
 
 // formContent returns the parsed content of a Form XObject, decoding and
