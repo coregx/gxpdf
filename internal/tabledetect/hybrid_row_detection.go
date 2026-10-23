@@ -3,6 +3,7 @@ package tabledetect
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/coregx/gxpdf/internal/extractor"
@@ -221,18 +222,41 @@ func (wa *DefaultWhitespaceAnalyzer) filterMultiLineCellBoundaries(elements []*e
 		elemCount int // Number of text elements in this row
 	}
 
+	// The elements by center Y, so that each row reads only its own
+	// elements: reading the page for every row was quadratic. A NaN center is
+	// in no row.
+	byCenterY := make([]int, 0, len(elements))
+	for i, elem := range elements {
+		if !math.IsNaN(elem.CenterY()) {
+			byCenterY = append(byCenterY, i)
+		}
+	}
+	sort.SliceStable(byCenterY, func(a, b int) bool {
+		return elements[byCenterY[a]].CenterY() < elements[byCenterY[b]].CenterY()
+	})
+	centers := make([]float64, len(byCenterY))
+	for pos, i := range byCenterY {
+		centers[pos] = elements[i].CenterY()
+	}
+
 	var rows []rowInfo
+	var inRow []int
 	for i := 0; i < len(rowBoundaries)-1; i++ {
 		bottom := rowBoundaries[i]
 		top := rowBoundaries[i+1]
 
-		// Find elements in this row
+		// Find elements in this row, in their order in elements: the row
+		// statistics below sum over them.
+		inRow = inRow[:0]
+		if !math.IsNaN(bottom) && !math.IsNaN(top) {
+			lo := sort.SearchFloat64s(centers, bottom)
+			hi := sort.SearchFloat64s(centers, top)
+			inRow = append(inRow, byCenterY[lo:max(lo, hi)]...)
+		}
+		slices.Sort(inRow)
 		var rowElems []*extractor.TextElement
-		for _, elem := range elements {
-			elemCenter := elem.CenterY()
-			if elemCenter >= bottom && elemCenter < top {
-				rowElems = append(rowElems, elem)
-			}
+		for _, index := range inRow {
+			rowElems = append(rowElems, elements[index])
 		}
 
 		if len(rowElems) == 0 {
