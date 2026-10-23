@@ -462,14 +462,19 @@ in the file may be wrong or hostile. Rules for code that reads documents:
 |------|-------|-------|
 | Page tree (`internal/parser/page_tree.go`) | visited set, iterative | depth 256 |
 | AcroForm fields (`internal/application/forms/field_tree.go`) | visited set | depth 64 |
-| Form XObjects (text extraction) | active-call set, parsed-content cache | depth 8, 100,000 invocations per page |
+| Form XObjects (text extraction) | active-call set, parsed-content cache; operators counted as they run | depth 8; per page 100,000 invocations and 10,000,000 operators run in Forms |
+| Text runs of a page (`internal/extractor/text_extractor.go`) | counted as each run is added, page content and Forms alike | 500,000 runs per page |
 | Nested arrays/dictionaries (`internal/parser/parser.go`, content operands in `internal/extractor/content_parser.go`) | depth checked on entering each container | 64 nested containers |
 | Object streams (`ParseObjectStream`, `internal/parser/parser.go`) | `/N` checked before it sizes an allocation; offsets in range and non-decreasing | 100,000 objects per stream |
 | Object streams that need each other to decode (`/Filter` or `/DecodeParms` stored in another object stream, `internal/parser/reader.go`) | stack of streams being decoded, a linked list in the context: cycle check and depth bound | 16 nested object streams |
+| Object streams that fail to load (`internal/parser/reader.go`) | the failure is recorded per stream and returned for its other objects; a cancelled context is not recorded, and a nesting-limit failure holds only from the depth it occurred at | loaded once |
 | Cross-reference sections (`/Prev` and `/XRefStm` chain, `internal/parser/reader.go`) | one entry budget shared by every section, taken before a section builds its entries | 2,000,000 entries per document |
 | Page content (`/Contents` stream or array, `internal/extractor/page_content.go`, shared by text, graphics and vector extraction) | the parts of an array are one logical stream: each part is decoded with the budget the page has left | one decoded stream's limit (64 MiB) for the whole page |
 | ToUnicode CMap `bfchar`/`bfrange` entries (`internal/extractor/cmap_parser.go`) | entries collected while parsing, then applied from last to first so each code is written once, by the entry that wins | 65,536 table writes per CMap, whatever the number of entries |
-| Graphics state stack (`q`/`Q`, `internal/extractor/graphics_parser.go`) | saved states omit the current path, so each costs a fixed size. Compatibility exception: excess saves and their matching restores are skipped, with an overflow warning, instead of returning a resource-limit error, because unclosed `q` is common in real files | 4,096 saved states |
+| Graphics state stack (`q`/`Q`, `internal/extractor/graphics_parser.go`) | saved states omit the current path, so each costs a fixed size. Compatibility exception: excess saves and their matching restores are skipped, with an overflow warning, instead of returning a resource-limit error: a deep run of `q` costs nothing more once it is bounded, and the states past the limit are not needed to extract text or tables | 4,096 saved states |
+| Ruling line intersections and table grids (`internal/tabledetect/grid_builder.go`) | each vertical line is compared only with the horizontal lines in its Y span; a cell's corners are searched on its own two lines; comparisons counted. A limit fails table extraction instead of falling back to a grid of the same lines | 100,000 intersections per page; 250,000 cells per grid or Stream table; 50,000,000 comparisons per search |
+| Cell text search (`internal/extractor/center_index.go`) | merge-sort tree of the page's text by center point, so a cell reads only its own elements | O(log² n) plus the elements found, per cell |
+| JPEG conversion (`Image.ToGoImage`, `internal/models/types/image.go`) | the frame header's size is checked before Go's decoder allocates the image | 256 MiB of samples |
 
 Hostile-document regressions live in `hostile_documents_test.go`; test PDFs
 with arbitrary object graphs are built with `internal/testutil.BuildPDF`.
