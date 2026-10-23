@@ -236,6 +236,9 @@ func (te *TableExtractor) extractStreamTable(region *TableRegion) (*domaintable.
 
 	rowCount := len(region.Rows) - 1
 	colCount := len(region.Columns) - 1
+	if tooManyGridCells(rowCount, colCount) {
+		return nil, gridCellsError(rowCount, colCount)
+	}
 
 	// Create table
 	tbl, err := domaintable.NewTable(rowCount, colCount)

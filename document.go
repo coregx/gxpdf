@@ -2,6 +2,7 @@ package gxpdf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/coregx/gxpdf/internal/application/forms"
@@ -189,6 +190,9 @@ func (d *Document) ExtractTablesWithOptions(opts *ExtractionOptions) ([]*Table, 
 		tableExtractor := tabledetect.NewTableExtractor(textElements)
 		for _, region := range detectedTables {
 			extracted, err := tableExtractor.ExtractTable(region)
+			if errors.Is(err, ErrResourceLimitExceeded) {
+				return nil, fmt.Errorf("gxpdf: failed to extract a table from page %d: %w", pageIndex, err)
+			}
 			if err != nil {
 				continue
 			}
