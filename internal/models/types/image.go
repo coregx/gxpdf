@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"os"
@@ -225,8 +226,31 @@ func (img *Image) ToGoImage() (image.Image, error) {
 	return img.buildGoImage()
 }
 
+// maxJPEGDecodedBytes bounds the samples a JPEG decodes to, the limit image
+// extraction puts on the decoded data of any image. The JPEG's own header,
+// not the image dictionary, sets the size it decodes to, and Go's decoder
+// allocates the whole image from the header before it reads any scan data: a
+// header of a few bytes claiming 65,535 x 65,535 pixels cost gigabytes.
+const maxJPEGDecodedBytes = 256 << 20
+
 // decodeJPEG decodes JPEG data to image.Image.
 func (img *Image) decodeJPEG() (image.Image, error) {
+	config, err := jpeg.DecodeConfig(bytes.NewReader(img.data))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode JPEG: %w", err)
+	}
+	components := int64(3)
+	switch config.ColorModel {
+	case color.GrayModel:
+		components = 1
+	case color.CMYKModel:
+		components = 4
+	}
+	width, height := int64(config.Width), int64(config.Height)
+	if width > maxJPEGDecodedBytes/components || height > maxJPEGDecodedBytes/(max(width, 1)*components) {
+		return nil, fmt.Errorf("%w: JPEG of %dx%d pixels exceeds %d decoded bytes",
+			ErrImageTooLarge, width, height, maxJPEGDecodedBytes)
+	}
 	goImg, err := jpeg.Decode(bytes.NewReader(img.data))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode JPEG: %w", err)
@@ -251,8 +275,10 @@ func (img *Image) buildGoImage() (image.Image, error) {
 
 // buildGrayImage builds a grayscale image.
 func (img *Image) buildGrayImage() (image.Image, error) {
-	expectedLen := img.width * img.height
-	if len(img.data) < expectedLen {
+	// int64: width x height may not fit an int on 32-bit platforms, where a
+	// wrapped product passed this check and NewGray panicked.
+	expectedLen := int64(img.width) * int64(img.height)
+	if int64(len(img.data)) < expectedLen {
 		return nil, fmt.Errorf("insufficient data for grayscale image: expected %d bytes, got %d",
 			expectedLen, len(img.data))
 	}
@@ -265,8 +291,8 @@ func (img *Image) buildGrayImage() (image.Image, error) {
 
 // buildRGBImage builds an RGB image.
 func (img *Image) buildRGBImage() (image.Image, error) {
-	expectedLen := img.width * img.height * 3
-	if len(img.data) < expectedLen {
+	expectedLen := int64(img.width) * int64(img.height) * 3 // int64: see buildGrayImage
+	if int64(len(img.data)) < expectedLen {
 		return nil, fmt.Errorf("insufficient data for RGB image: expected %d bytes, got %d",
 			expectedLen, len(img.data))
 	}
@@ -334,4 +360,8 @@ var (
 
 	// ErrInvalidBitsPerComponent is returned when bits per component is invalid.
 	ErrInvalidBitsPerComponent = errors.New("bits per component must be between 1 and 16")
+
+	// ErrImageTooLarge is returned when an image would decode to more than
+	// maxJPEGDecodedBytes.
+	ErrImageTooLarge = errors.New("image too large to decode")
 )
