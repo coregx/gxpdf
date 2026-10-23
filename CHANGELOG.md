@@ -7,7 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Crafted PDFs could exhaust the stack, memory or CPU** ([GHSA-fmjf-2q48-5cmv](https://github.com/coregx/gxpdf/security/advisories/GHSA-fmjf-2q48-5cmv), reported with fixes by @kari-pikkarainen). A file of a few kilobytes to a few megabytes could:
+  - overflow the stack with deeply nested arrays or dictionaries, in objects or in content stream operands — nesting is now limited to 64 levels;
+  - size an allocation with an object stream's `/N`, or panic with decreasing object offsets — `/N` is checked against the stream header and 100,000 objects, and offsets must not decrease;
+  - declare more cross-reference entries across a `/Prev` chain than any one section may — the chain shares one budget of 2,000,000 entries;
+  - panic in a ToUnicode CMap that ends inside a string escape;
+  - copy the current path into every graphics state saved with `q` — the path is no longer saved, and 4,096 states are kept.
+
+  Found while integrating these fixes:
+  - object streams that need each other to decode recursed once per stream — 16 may nest;
+  - a ToUnicode CMap repeating a full-width `bfrange` wrote 65,536 codes per line — every code is now written once;
+  - a `/Contents` array naming one stream many times decoded it every time — the whole page shares one stream's 64 MiB limit;
+  - an object stream that failed to load was loaded again for each object it holds — the failure is recorded;
+  - nested Form XObjects ran a Form's operators up to 100,000 times, and nothing bounded the text runs of a page — a page now runs at most 10,000,000 operators in Forms and has at most 500,000 text runs;
+  - merging a text run copied its text at every glyph, quadratic in the run;
+  - lattice detection compared every ruling line intersection with every other: 87 KB of ruling lines ran for hours — a page may have 100,000 intersections, and a table 250,000 cells;
+  - table extraction read every text element of the page for each cell, and sorted the segments of a dashed rule with a bubble sort — both are now searched and sorted in n log n;
+  - `Image.ToGoImage` and `SaveToFile` decoded a JPEG at the size its header claims, gigabytes from a header of a few bytes — 256 MiB of samples; on 32-bit platforms an image whose width × height overflows an `int` panicked.
+
+  Every limit is reported as an error wrapping `ErrResourceLimitExceeded`. The limits on text runs, Form operators, ruling line intersections and table cells are at least ten times the largest values found on any page of a reference corpus of 898 files.
+
+### Changed
+- **`ExtractTablesWithOptions` returns `ErrResourceLimitExceeded` instead of skipping a table** that is past a processing limit, so a page that could not be processed is not mistaken for a page without tables. Other extraction errors still skip the table.
+
 ### Fixed
+- **An object stream could stand in for objects the cross-reference table puts elsewhere.** Decoding an object stream cached every object it holds, so an object that a later incremental update replaced, or one the table does not list at all, was returned instead of the object the table names, depending on which object was read first. Only objects the table places in the stream are taken from it now, as pdf.js does.
 - **Pages with an inline image could not be read.** The content-stream lexer tokenized the binary payload of an inline image (`BI ... ID <data> EI`) as operators, so the flate data of a sampled image failed the page with `unknown token "x"` — ICDAR 2013 `us-010.pdf` and `us-011a.pdf` failed every extraction this way. The payload is now skipped up to the `EI` that ends it; as the spec requires, that `EI` must be preceded by white space, so binary data that happens to contain those letters does not cut it short, and a payload with no `EI` ends the stream instead of failing it.
 - **Streams whose `/Length` is missing or indirect failed to decode.** The scan-to-`endstream` fallback kept the end-of-line marker that follows the `stream` keyword in the data, so a flate stream began with `0x0A` before its `0x78 0x9C` header and every such stream failed with `zlib: invalid header` (`foo.pdf`, `detect_vertical_false.pdf`, and `electoral_roll.pdf`, which did not even open because its object stream failed). The marker after `stream` is now skipped. The marker before `endstream` is deliberately kept: without `/Length` it cannot be told from a last byte of `0x0A` that belongs to the data, and removing it corrupted three files that used to parse (`golang.pdf`, `gobook.0.pdf`, `us-031a.pdf`).
 
