@@ -3,6 +3,7 @@ package extractor
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 
 	"github.com/coregx/gxpdf/internal/parser"
 )
@@ -116,7 +117,8 @@ func (cp *ContentParser) ParseOperators() ([]*Operator, error) {
 	return operators, nil
 }
 
-// tokenToObject converts a token to a PDF object.
+// tokenToObject converts a token to a PDF object. The lexer has already
+// restricted numeric tokens to PDF decimal syntax.
 //
 //nolint:cyclop // Token type checking requires many cases
 func (cp *ContentParser) tokenToObject(token parser.Token) (parser.PdfObject, error) {
@@ -131,18 +133,14 @@ func (cp *ContentParser) tokenToObject(token parser.Token) (parser.PdfObject, er
 		return parser.NewBoolean(false), nil
 
 	case parser.TokenInteger:
-		// Parse integer from string value
-		var val int64
-		_, err := fmt.Sscanf(token.Value, "%d", &val)
+		val, err := strconv.ParseInt(token.Value, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("invalid integer: %s", token.Value)
 		}
 		return parser.NewInteger(val), nil
 
 	case parser.TokenReal:
-		// Parse float from string value
-		var val float64
-		_, err := fmt.Sscanf(token.Value, "%f", &val)
+		val, err := strconv.ParseFloat(token.Value, 64)
 		if err != nil {
 			return nil, fmt.Errorf("invalid real: %s", token.Value)
 		}
