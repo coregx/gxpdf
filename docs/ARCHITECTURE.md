@@ -516,7 +516,6 @@ go test -bench=. -benchmem ./...
 - `github.com/stretchr/testify` - Assertions
 
 **Build**:
-- Go 1.26+
 - golangci-lint
 
 ## Performance Considerations
