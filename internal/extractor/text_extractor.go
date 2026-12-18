@@ -1063,14 +1063,19 @@ func limitOrDefault(limit, def int) int {
 // formContent returns the parsed content of a Form XObject, decoding and
 // parsing it only on first use within the page. A Form that cannot be decoded
 // or parsed yields nil (and is not retried), except that a processing limit hit
-// while parsing it is kept in limitErr, so the page fails instead of silently
-// losing the Form's content.
+// while decoding or parsing it is kept in limitErr, so the page fails instead
+// of silently losing the Form's content.
 func (te *TextExtractor) formContent(form *parser.Stream) []*Operator {
 	if operators, cached := te.formOperators[form]; cached {
 		return operators
 	}
 	var operators []*Operator
-	if data, err := te.decodeStream(form); err == nil && len(data) > 0 {
+	data, err := te.decodeStream(form)
+	if err != nil {
+		if errors.Is(err, parser.ErrStreamDecodeLimit) && te.limitErr == nil {
+			te.limitErr = fmt.Errorf("%w: Form XObject content: %w", ErrResourceLimitExceeded, err)
+		}
+	} else if len(data) > 0 {
 		parsed, err := NewContentParser(data).ParseOperators()
 		switch {
 		case err == nil:
