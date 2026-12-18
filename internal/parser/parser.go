@@ -9,9 +9,9 @@ import (
 	"strconv"
 )
 
-// ErrResourceLimitExceeded is wrapped by every error returned because a
-// document exceeds a processing limit that protects against crafted or
-// corrupted input. extractor.ErrResourceLimitExceeded and
+// ErrResourceLimitExceeded is wrapped by errors returned when a document
+// exceeds a processing limit that protects against crafted or corrupted
+// input. extractor.ErrResourceLimitExceeded and
 // gxpdf.ErrResourceLimitExceeded are this value. Use errors.Is to detect it.
 var ErrResourceLimitExceeded = errors.New("gxpdf: content exceeds processing limits")
 

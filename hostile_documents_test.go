@@ -556,6 +556,85 @@ func objectStreamChainPDF(n int) []byte {
 	return buf.Bytes()
 }
 
+// formFilterChainPDF assembles a PDF whose page invokes Form XObject 5, whose
+// /Filter is object 6+n: the first of n object streams (objects 6 to 5+n) that
+// need each other to decode. The /Filter of stream i is the object held by
+// stream i+1, so resolving the Form's /Filter decodes the chain up to n nested
+// object streams. Object 6+2n is the XRef stream.
+func formFilterChainPDF(n int) []byte {
+	catalog, pages, page, content, form := 1, 2, 3, 4, 5
+	firstStream := 6
+	firstStored := 6 + n
+	xrefObject := 6 + 2*n
+	offsets := make([]int, xrefObject+1)
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n")
+	offsets[catalog] = buf.Len()
+	buf.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	offsets[pages] = buf.Len()
+	buf.WriteString("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+	offsets[page] = buf.Len()
+	buf.WriteString("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>\nendobj\n")
+	const pageContent = "/X Do"
+	offsets[content] = buf.Len()
+	fmt.Fprintf(&buf, "4 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n", len(pageContent), pageContent)
+	const formContent = "BT ET"
+	offsets[form] = buf.Len()
+	fmt.Fprintf(&buf, "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Filter %d 0 R /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+		firstStored, len(formContent), formContent)
+	for i := 0; i < n; i++ {
+		objectNumber := firstStored + i
+		header := fmt.Sprintf("%d 0 ", objectNumber)
+		body := "null"
+		if i == 0 {
+			body = "/FlateDecode"
+		}
+		filter := ""
+		if i < n-1 {
+			filter = fmt.Sprintf(" /Filter %d 0 R", objectNumber+1)
+		}
+		offsets[firstStream+i] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /ObjStm /N 1 /First %d%s /Length %d >>\nstream\n%s%s\nendstream\nendobj\n",
+			firstStream+i, len(header), filter, len(header)+len(body), header, body)
+	}
+	offsets[xrefObject] = buf.Len()
+	// /W [1 4 2]: type, an absolute offset or the containing object stream
+	// number, and the object's index inside that stream.
+	var entries bytes.Buffer
+	entry := func(kind byte, field2, field3 int) {
+		entries.Write([]byte{kind, byte(field2 >> 24), byte(field2 >> 16), byte(field2 >> 8), byte(field2),
+			byte(field3 >> 8), byte(field3)})
+	}
+	entry(0, 0, 0xffff)
+	for object := 1; object <= xrefObject; object++ {
+		if object >= firstStored && object < xrefObject {
+			entry(2, firstStream+(object-firstStored), 0)
+		} else {
+			entry(1, offsets[object], 0)
+		}
+	}
+	fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root %d 0 R /Length %d >>\nstream\n",
+		xrefObject, xrefObject+1, catalog, entries.Len())
+	buf.Write(entries.Bytes())
+	fmt.Fprintf(&buf, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", offsets[xrefObject])
+	return buf.Bytes()
+}
+
+// TestFormFilterObjectStreamChainFailsExtraction checks that a Form XObject
+// whose /Filter resolves through more nested object streams than the decode
+// depth limit allows (17 streams, one more than the 16-stream bound) fails the
+// page with ErrResourceLimitExceeded instead of silently losing the Form.
+func TestFormFilterObjectStreamChainFailsExtraction(t *testing.T) {
+	doc, err := OpenFromBytes(formFilterChainPDF(17))
+	if err != nil {
+		t.Fatalf("OpenFromBytes: %v", err)
+	}
+	defer doc.Close()
+	if _, err := doc.ExtractTextFromPage(1); !errors.Is(err, ErrResourceLimitExceeded) {
+		t.Errorf("ExtractTextFromPage error = %v, want ErrResourceLimitExceeded", err)
+	}
+}
+
 // TestObjectStreamChainWithinLimitOpens checks that a short chain of object
 // streams that need each other to decode still opens.
 func TestObjectStreamChainWithinLimitOpens(t *testing.T) {

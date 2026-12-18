@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - table extraction read every text element of the page for each cell, and sorted the segments of a dashed rule with a bubble sort — both are now searched and sorted in n log n;
   - `Image.ToGoImage` and `SaveToFile` decoded a JPEG at the size its header claims, gigabytes from a header of a few bytes — 256 MiB of samples; on 32-bit platforms an image whose width × height overflows an `int` panicked.
 
-  Every limit is reported as an error wrapping `ErrResourceLimitExceeded`, except the graphics state stack: `q` saves past 4,096 and their matching restores are skipped and logged without failing the page. The limits on text runs, Form operators, ruling line intersections and table cells are at least ten times the largest values found on any page of a reference corpus of 898 files.
+  Limits added here are reported as an error wrapping `ErrResourceLimitExceeded`, except the graphics state stack: `q` saves past 4,096 and their matching restores are skipped and logged without failing the page. The limits on text runs, Form operators, ruling line intersections and table cells are at least ten times the largest values found on any page of a reference corpus of 898 files.
 
 ### Changed
 - **`ExtractTablesWithOptions` returns `ErrResourceLimitExceeded` instead of skipping a table** that is past a processing limit, so a page that could not be processed is not mistaken for a page without tables. Other extraction errors still skip the table.
