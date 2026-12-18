@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"strings"
 	"unicode/utf16"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // FontDecoder decodes glyph byte sequences to Unicode strings using CMap tables.
@@ -96,6 +98,12 @@ func (d *FontDecoder) DecodeString(glyphBytes []byte) string {
 		return d.decodeUTF16BE(glyphBytes)
 	}
 
+	// GBK-EUC-H or GBK-EUC-V
+	if d.cmap == nil && strings.Contains(d.encoding, "GBK-EUC") {
+		bs, _ := gbkDecoder.Bytes(glyphBytes)
+		return string(bs)
+	}
+
 	// Try decoding with configured glyph size (1 or 2 bytes)
 	decodedStr := d.decodeWithGlyphSize(glyphBytes, d.use2ByteGlyphs)
 
@@ -115,6 +123,8 @@ func (d *FontDecoder) DecodeString(glyphBytes []byte) string {
 
 	return decodedStr
 }
+
+var gbkDecoder = simplifiedchinese.GBK.NewDecoder()
 
 // decodeWithGlyphSize decodes bytes using specified glyph size (1 or 2 bytes per glyph)
 func (d *FontDecoder) decodeWithGlyphSize(glyphBytes []byte, use2Byte bool) string {
