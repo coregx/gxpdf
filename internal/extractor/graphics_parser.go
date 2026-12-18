@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/coregx/gxpdf/internal/parser"
+	"github.com/coregx/gxpdf/logging"
 )
 
 // GraphicsElement represents a graphics element extracted from a PDF page.
@@ -106,7 +107,18 @@ type GraphicsParser struct {
 	elements   []*GraphicsElement
 	state      *GraphicsState
 	stateStack []*GraphicsState // graphics state stack for q/Q operators
+	// ignoredSaves counts q operators ignored because the stack was full;
+	// the Q operators that match them are ignored too.
+	ignoredSaves int
 }
+
+// maxGraphicsStateDepth bounds the graphics state stack of one page. ISO
+// 32000-2 Annex C notes that earlier PDF versions limited q nesting to 28;
+// some generators never close their q operators, so the stack is kept much
+// deeper, and q operators beyond it are ignored instead of failing the page.
+// A saved state does not include the current path, so the full stack takes
+// under 1 MiB.
+const maxGraphicsStateDepth = 4096
 
 // GraphicsState tracks the current graphics state during parsing.
 type GraphicsState struct {
@@ -160,6 +172,7 @@ func (gp *GraphicsParser) ParseFromPage(pageNum int) ([]*GraphicsElement, error)
 	gp.elements = []*GraphicsElement{}
 	gp.state = NewGraphicsState()
 	gp.stateStack = nil
+	gp.ignoredSaves = 0
 
 	// Get page
 	page, err := gp.reader.GetPageWithContext(gp.ctx, pageNum)
@@ -199,75 +212,9 @@ func (gp *GraphicsParser) ParseFromPage(pageNum int) ([]*GraphicsElement, error)
 	return gp.elements, nil
 }
 
-// getPageContent retrieves and decodes the content stream(s) for a page.
-//
-// This is the same logic as text extraction.
-//
-//nolint:cyclop,dupl // Similar to TextExtractor.getPageContent, refactoring later
+// getPageContent returns the decoded content of page (see pageContent).
 func (gp *GraphicsParser) getPageContent(page *parser.Dictionary) ([]byte, error) {
-	contentsObj := page.Get("Contents")
-	if contentsObj == nil {
-		// No content stream - empty page
-		return []byte{}, nil
-	}
-
-	// Resolve if it's an indirect reference
-	if ref, ok := contentsObj.(*parser.IndirectReference); ok {
-		resolved, err := gp.reader.GetObjectWithContext(gp.ctx, ref.Number)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve contents reference: %w", err)
-		}
-		contentsObj = resolved
-	}
-
-	var allContent []byte
-
-	// Check if it's a single stream or an array of streams
-	switch obj := contentsObj.(type) {
-	case *parser.Stream:
-		// Single stream
-		content, err := gp.decodeStream(obj)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode content stream: %w", err)
-		}
-		allContent = content
-
-	case *parser.Array:
-		// Array of streams - concatenate them
-		for i := 0; i < obj.Len(); i++ {
-			streamRef := obj.Get(i)
-			if streamRef == nil {
-				return nil, fmt.Errorf("content stream %d is null", i)
-			}
-
-			// Resolve indirect reference
-			if ref, ok := streamRef.(*parser.IndirectReference); ok {
-				resolved, err := gp.reader.GetObjectWithContext(gp.ctx, ref.Number)
-				if err != nil {
-					return nil, fmt.Errorf("failed to resolve content stream %d: %w", i, err)
-				}
-				streamRef = resolved
-			}
-
-			// Decode stream
-			stream, ok := streamRef.(*parser.Stream)
-			if !ok {
-				return nil, fmt.Errorf("content stream %d is %T, want Stream", i, streamRef)
-			}
-			content, err := gp.decodeStream(stream)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decode content stream %d: %w", i, err)
-			}
-			allContent = append(allContent, content...)
-			// Add space between streams for safety
-			allContent = append(allContent, ' ')
-		}
-
-	default:
-		return nil, fmt.Errorf("unexpected Contents type: %T", obj)
-	}
-
-	return allContent, nil
+	return pageContent(gp.ctx, gp.reader, page)
 }
 
 // decodeStream delegates to the parser's canonical bounded filter pipeline.
@@ -522,34 +469,50 @@ func (gp *GraphicsParser) transformPoint(x, y float64) Point {
 	return NewPoint(tx, ty)
 }
 
-// saveState pushes a deep copy of the current graphics state onto the stack.
-// This implements the PDF "q" (save graphics state) operator.
+// saveState pushes a copy of the current graphics state onto the stack.
+// This implements the PDF "q" (save graphics state) operator. Once the stack
+// holds maxGraphicsStateDepth states, further q operators are counted and
+// ignored.
+//
+// The current path is not part of the graphics state and is not saved and
+// restored with it (ISO 32000-2 §8.5.2.1): q and Q leave it unchanged.
+// Conforming content cannot use q inside a path object (ISO 32000-1 §8.2,
+// Figure 9), so the path is empty there anyway.
 //
 // Reference: PDF 1.7 specification, Section 8.4.4 (Graphics State Operators).
 func (gp *GraphicsParser) saveState() {
-	saved := *gp.state
-	// Deep copy the CurrentPath slice so the saved state is independent.
-	if len(gp.state.CurrentPath) > 0 {
-		saved.CurrentPath = make([]Point, len(gp.state.CurrentPath))
-		copy(saved.CurrentPath, gp.state.CurrentPath)
-	} else {
-		saved.CurrentPath = []Point{}
+	if len(gp.stateStack) >= maxGraphicsStateDepth {
+		if gp.ignoredSaves == 0 {
+			logging.Logger().Warn("graphics state stack full; ignoring further q operators",
+				"limit", maxGraphicsStateDepth)
+		}
+		gp.ignoredSaves++
+		return
 	}
+	saved := *gp.state
+	saved.CurrentPath = nil
 	gp.stateStack = append(gp.stateStack, &saved)
 }
 
 // restoreState pops the top of the graphics state stack and restores it as the
 // current state. This implements the PDF "Q" (restore graphics state) operator.
 //
-// A Q without a matching q (malformed PDF) is silently ignored.
+// A Q without a matching q (malformed PDF) is silently ignored, as is a Q
+// that matches a q ignored by saveState.
 //
 // Reference: PDF 1.7 specification, Section 8.4.4 (Graphics State Operators).
 func (gp *GraphicsParser) restoreState() {
+	if gp.ignoredSaves > 0 {
+		gp.ignoredSaves--
+		return
+	}
 	n := len(gp.stateStack)
 	if n == 0 {
 		return
 	}
+	currentPath := gp.state.CurrentPath
 	gp.state = gp.stateStack[n-1]
+	gp.state.CurrentPath = currentPath
 	gp.stateStack = gp.stateStack[:n-1]
 }
 

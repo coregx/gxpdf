@@ -110,6 +110,66 @@ type CMapParser struct {
 	data   []byte
 	pos    int
 	length int
+
+	// ranges holds the bfchar and bfrange mappings in the order they appear.
+	// Parse adds them to the table at the end (see applyCMapRanges).
+	ranges []cmapRange
+}
+
+// cmapRange is one bfchar or bfrange mapping as read: the codes first to last
+// map to consecutive code points starting at unicode.
+type cmapRange struct {
+	first, last uint16
+	unicode     rune
+}
+
+// addRange records a mapping of the codes first to last; a range with last
+// before first maps nothing.
+func (p *CMapParser) addRange(first, last uint16, unicode rune) {
+	if last >= first {
+		p.ranges = append(p.ranges, cmapRange{first: first, last: last, unicode: unicode})
+	}
+}
+
+// applyCMapRanges adds ranges to table. A later mapping of a code replaces an
+// earlier one, so the ranges are applied from last to first and each code is
+// written once, by the last range that covers it. Writing every range in
+// order instead cost up to 65,536 map writes per bfrange line whatever the
+// size of the line: ten thousand repeated "<0000> <FFFF> <0041>" lines, a
+// few hundred bytes compressed, took over a minute to parse.
+//
+// next[c] leads to the smallest code >= c that is not written yet (a
+// union-find with path halving), so skipping written codes is cheap and the
+// whole pass is near-linear in the number of ranges plus the codes written.
+func applyCMapRanges(table *CMapTable, ranges []cmapRange) {
+	if len(ranges) == 0 {
+		return
+	}
+	var maxCode uint16
+	for _, r := range ranges {
+		maxCode = max(maxCode, r.last)
+	}
+	// Codes 0 to maxCode, plus a sentinel meaning "no code left".
+	none := uint32(maxCode) + 1
+	next := make([]uint32, none+1)
+	for i := range next {
+		next[i] = uint32(i)
+	}
+	find := func(code uint32) uint32 {
+		for next[code] != code {
+			next[code] = next[next[code]]
+			code = next[code]
+		}
+		return code
+	}
+
+	for i := len(ranges) - 1; i >= 0 && find(0) != none; i-- {
+		r := ranges[i]
+		for code := find(uint32(r.first)); code <= uint32(r.last); code = find(code) {
+			table.mappings[uint16(code)] = r.unicode + rune(code-uint32(r.first))
+			next[code] = code + 1
+		}
+	}
 }
 
 // NewCMapParser creates a new CMapParser for the given stream data.
@@ -160,13 +220,13 @@ func (p *CMapParser) Parse() (*CMapTable, error) {
 
 		case "beginbfchar":
 			// Parse single character mappings
-			if err := p.parseBfChar(table); err != nil {
+			if err := p.parseBfChar(); err != nil {
 				return nil, fmt.Errorf("failed to parse beginbfchar: %w", err)
 			}
 
 		case "beginbfrange":
 			// Parse range mappings
-			if err := p.parseBfRange(table); err != nil {
+			if err := p.parseBfRange(); err != nil {
 				return nil, fmt.Errorf("failed to parse beginbfrange: %w", err)
 			}
 
@@ -176,6 +236,7 @@ func (p *CMapParser) Parse() (*CMapTable, error) {
 		}
 	}
 
+	applyCMapRanges(table, p.ranges)
 	return table, nil
 }
 
@@ -190,7 +251,7 @@ func (p *CMapParser) Parse() (*CMapTable, error) {
 //	endbfchar
 //
 // The destination code may be a UTF-16BE surrogate pair (8 hex chars = 4 bytes).
-func (p *CMapParser) parseBfChar(table *CMapTable) error {
+func (p *CMapParser) parseBfChar() error {
 	for {
 		token := p.nextToken()
 		if token == "" || token == "endbfchar" {
@@ -223,7 +284,7 @@ func (p *CMapParser) parseBfChar(table *CMapTable) error {
 			continue
 		}
 
-		table.AddMapping(uint16(glyphID), r)
+		p.addRange(uint16(glyphID), uint16(glyphID), r)
 	}
 
 	return nil
@@ -242,7 +303,7 @@ func (p *CMapParser) parseBfChar(table *CMapTable) error {
 //     Maps srcLow+i → dst_i exactly.
 //
 // Reference: PDF 1.7 specification, Section 9.7.5 (ToUnicode CMaps).
-func (p *CMapParser) parseBfRange(table *CMapTable) error {
+func (p *CMapParser) parseBfRange() error {
 	for {
 		token := p.nextToken()
 		if token == "" || token == "endbfrange" {
@@ -280,7 +341,7 @@ func (p *CMapParser) parseBfRange(table *CMapTable) error {
 		// Array form: [<dst0> <dst1> ... <dstN>]
 		// nextToken() returns the full "[...]" as a single token.
 		if strings.HasPrefix(dstToken, "[") {
-			p.parseBfRangeArray(table, uint16(startGlyphID), uint16(endGlyphID), dstToken)
+			p.parseBfRangeArray(uint16(startGlyphID), uint16(endGlyphID), dstToken)
 			continue
 		}
 
@@ -294,7 +355,7 @@ func (p *CMapParser) parseBfRange(table *CMapTable) error {
 			continue
 		}
 
-		table.AddRangeMapping(uint16(startGlyphID), uint16(endGlyphID), startUnicode)
+		p.addRange(uint16(startGlyphID), uint16(endGlyphID), startUnicode)
 	}
 
 	return nil
@@ -307,7 +368,7 @@ func (p *CMapParser) parseBfRange(table *CMapTable) error {
 // Each element in the array is a hex string that maps to the corresponding
 // source code: srcLow+i → dst_i. The array token has already been consumed
 // by nextToken() as the full "[...]" string.
-func (p *CMapParser) parseBfRangeArray(table *CMapTable, srcLow, srcHigh uint16, arrayToken string) {
+func (p *CMapParser) parseBfRangeArray(srcLow, srcHigh uint16, arrayToken string) {
 	// Strip the enclosing brackets
 	inner := strings.TrimPrefix(arrayToken, "[")
 	inner = strings.TrimSuffix(inner, "]")
@@ -333,7 +394,7 @@ func (p *CMapParser) parseBfRangeArray(table *CMapTable, srcLow, srcHigh uint16,
 			continue
 		}
 
-		table.AddMapping(srcCode, r)
+		p.addRange(srcCode, srcCode, r)
 		srcCode++
 	}
 }
@@ -547,8 +608,10 @@ func (p *CMapParser) nextToken() string {
 		depth := 1
 		for p.pos < p.length && depth > 0 {
 			if p.data[p.pos] == '\\' {
-				// Skip escaped character
-				p.pos += 2
+				// Skip the backslash and the escaped character, if any. A
+				// trailing backslash ends the (unterminated) string like
+				// end of data does, instead of moving past the end.
+				p.pos = min(p.pos+2, p.length)
 				continue
 			}
 			if p.data[p.pos] == '(' {

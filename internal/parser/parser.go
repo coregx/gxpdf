@@ -3,10 +3,39 @@ package parser
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 )
+
+// ErrResourceLimitExceeded is wrapped by errors returned when a document
+// exceeds a processing limit that protects against crafted or corrupted
+// input. extractor.ErrResourceLimitExceeded and
+// gxpdf.ErrResourceLimitExceeded are this value. Use errors.Is to detect it.
+var ErrResourceLimitExceeded = errors.New("gxpdf: content exceeds processing limits")
+
+// MaxObjectNestingDepth is the number of arrays and dictionaries that may be
+// nested inside each other, in file objects and in content stream operands.
+// Real PDF objects nest only a few levels deep; the limit keeps a run of '['
+// or '<<' from growing the call stack until the runtime aborts with a stack
+// overflow, which cannot be recovered.
+const MaxObjectNestingDepth = 64
+
+// ErrObjectNestingLimit is returned when arrays and dictionaries are nested
+// more than MaxObjectNestingDepth deep. It wraps ErrResourceLimitExceeded.
+var ErrObjectNestingLimit = fmt.Errorf("%w: object nesting limit exceeded", ErrResourceLimitExceeded)
+
+// CheckObjectNestingDepth returns an error wrapping ErrObjectNestingLimit when
+// a container at the given depth (1 for an outermost array or dictionary)
+// is nested too deeply.
+func CheckObjectNestingDepth(depth int) error {
+	if depth > MaxObjectNestingDepth {
+		return fmt.Errorf("%w: more than %d nested arrays or dictionaries",
+			ErrObjectNestingLimit, MaxObjectNestingDepth)
+	}
+	return nil
+}
 
 // Use keyword constants from token.go
 
@@ -20,6 +49,10 @@ type Parser struct {
 	current Token
 	peek    Token
 	hasPeek bool
+
+	// xrefBudget is the number of cross-reference entries the sections of
+	// the document being read may still declare (see takeXRefEntries).
+	xrefBudget *int
 }
 
 // NewParser creates a new parser that reads from the given reader.
@@ -94,6 +127,13 @@ func (p *Parser) match(expected TokenType) bool {
 //
 //nolint:cyclop,funlen // Object parsing inherently requires checking many types.
 func (p *Parser) ParseObject() (PdfObject, error) {
+	return p.parseObjectAtDepth(0)
+}
+
+// parseObjectAtDepth parses an object enclosed in depth arrays or dictionaries.
+//
+//nolint:cyclop,funlen // Object parsing inherently requires checking many types.
+func (p *Parser) parseObjectAtDepth(depth int) (PdfObject, error) {
 	switch p.current.Type {
 	case TokenInteger:
 		// Could be an integer, or start of indirect reference (N G R)
@@ -163,10 +203,10 @@ func (p *Parser) ParseObject() (PdfObject, error) {
 		return NewNull(), nil
 
 	case TokenArrayStart:
-		return p.parseArray()
+		return p.parseArrayAtDepth(depth + 1)
 
 	case TokenDictStart:
-		return p.parseDictionary()
+		return p.parseDictionaryAtDepth(depth + 1)
 
 	case TokenEOF:
 		return nil, io.EOF
@@ -177,8 +217,12 @@ func (p *Parser) ParseObject() (PdfObject, error) {
 	}
 }
 
-// parseArray parses a PDF array: [ obj1 obj2 ... ].
-func (p *Parser) parseArray() (*Array, error) {
+// parseArrayAtDepth parses a PDF array: [ obj1 obj2 ... ]. depth counts the
+// array itself and the containers enclosing it.
+func (p *Parser) parseArrayAtDepth(depth int) (*Array, error) {
+	if err := CheckObjectNestingDepth(depth); err != nil {
+		return nil, err
+	}
 	// Expect '['
 	if err := p.expect(TokenArrayStart); err != nil {
 		return nil, err
@@ -193,7 +237,10 @@ func (p *Parser) parseArray() (*Array, error) {
 				p.current.Line, p.current.Column)
 		}
 
-		obj, err := p.ParseObject()
+		obj, err := p.parseObjectAtDepth(depth)
+		if errors.Is(err, ErrObjectNestingLimit) {
+			return nil, err // returned as is, not wrapped once per level
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse array element: %w", err)
 		}
@@ -211,6 +258,15 @@ func (p *Parser) parseArray() (*Array, error) {
 
 // parseDictionary parses a PDF dictionary: << /Key1 value1 /Key2 value2 >>.
 func (p *Parser) parseDictionary() (*Dictionary, error) {
+	return p.parseDictionaryAtDepth(1)
+}
+
+// parseDictionaryAtDepth parses a dictionary; depth counts the dictionary
+// itself and the containers enclosing it.
+func (p *Parser) parseDictionaryAtDepth(depth int) (*Dictionary, error) {
+	if err := CheckObjectNestingDepth(depth); err != nil {
+		return nil, err
+	}
 	// Expect '<<'
 	if err := p.expect(TokenDictStart); err != nil {
 		return nil, err
@@ -234,7 +290,10 @@ func (p *Parser) parseDictionary() (*Dictionary, error) {
 		_ = p.advance()
 
 		// Parse value
-		value, err := p.ParseObject()
+		value, err := p.parseObjectAtDepth(depth)
+		if errors.Is(err, ErrObjectNestingLimit) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse dictionary value for key %q: %w", key, err)
 		}
@@ -470,6 +529,12 @@ func (p *Parser) getReaderFromLexer() *bufio.Reader {
 	return p.lexer.reader
 }
 
+// maxObjectStreamObjects bounds the /N object count of one object stream.
+// Writers put a few hundred objects in each stream at most (qpdf and Acrobat
+// write about 100); the limit keeps an untrusted /N from sizing large
+// allocations.
+const maxObjectStreamObjects = 100_000
+
 // ParseObjectStream parses an Object Stream (PDF 1.5+) and returns the contained objects.
 //
 // Object Streams compress multiple objects together for efficiency. The format is:
@@ -500,6 +565,17 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 	if firstOffset < 0 || firstOffset > len(decodedData) {
 		return nil, fmt.Errorf("invalid first offset: %d (data length: %d)", firstOffset, len(decodedData))
 	}
+	// Validate the untrusted /N before using it as an allocation capacity or
+	// loop bound. Every header entry is two integer tokens separated by
+	// whitespace from each other and from the next entry, so even the
+	// shortest form ("0 0 ") takes four bytes (three for the final entry).
+	if numObjects > maxObjectStreamObjects {
+		return nil, fmt.Errorf("%w: object stream /N %d exceeds %d objects",
+			ErrResourceLimitExceeded, numObjects, maxObjectStreamObjects)
+	}
+	if maxFromHeader := (firstOffset + 1) / 4; numObjects > maxFromHeader {
+		return nil, fmt.Errorf("object count %d exceeds object stream header capacity %d", numObjects, maxFromHeader)
+	}
 
 	// Parse the header section (object numbers and offsets)
 	headerData := decodedData[:firstOffset]
@@ -511,6 +587,7 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 		offset int
 	}
 	objects := make([]objInfo, 0, numObjects)
+	objectDataLength := len(decodedData) - firstOffset
 
 	for i := 0; i < numObjects; i++ {
 		// Read object number
@@ -531,6 +608,17 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 		if err != nil {
 			return nil, fmt.Errorf("invalid offset at index %d: %w", i, err)
 		}
+		// Offsets index into the object data, and each object ends where the
+		// next one starts, so they must not decrease (ISO 32000-2 §7.5.7
+		// requires them in increasing order).
+		if offset < 0 || offset > objectDataLength {
+			return nil, fmt.Errorf("invalid offset %d for object %d (object data length: %d)",
+				offset, objNum, objectDataLength)
+		}
+		if i > 0 && offset < objects[i-1].offset {
+			return nil, fmt.Errorf("object stream offsets decrease at index %d: %d follows %d",
+				i, offset, objects[i-1].offset)
+		}
 		_ = headerParser.advance()
 
 		objects = append(objects, objInfo{number: objNum, offset: offset})
@@ -542,16 +630,10 @@ func (p *Parser) ParseObjectStream(decodedData []byte, numObjects, firstOffset i
 
 	for i, info := range objects {
 		// Calculate the end offset (start of next object, or end of data)
+		// Offsets were validated as in range and non-decreasing above.
 		endOffset := len(objectData)
 		if i+1 < len(objects) {
 			endOffset = objects[i+1].offset
-		}
-
-		if info.offset < 0 || info.offset > len(objectData) {
-			return nil, fmt.Errorf("invalid offset %d for object %d", info.offset, info.number)
-		}
-		if endOffset > len(objectData) {
-			endOffset = len(objectData)
 		}
 
 		// Extract this object's data

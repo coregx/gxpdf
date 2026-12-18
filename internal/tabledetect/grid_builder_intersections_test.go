@@ -50,7 +50,7 @@ func TestFindIntersections_SingleCross(t *testing.T) {
 	h := newH(0, 100, 50)
 	v := newV(50, 0, 100)
 
-	got := FindIntersections([]*RulingLine{h}, []*RulingLine{v}, 2.0)
+	got := mustFindIntersections(t, []*RulingLine{h}, []*RulingLine{v}, 2.0)
 
 	require.Len(t, got, 1)
 	assert.InDelta(t, 50.0, got[0].X, 0.01)
@@ -68,7 +68,7 @@ func TestFindIntersections_NoOverlap(t *testing.T) {
 	h := newH(0, 40, 50)
 	v := newV(60, 0, 100)
 
-	got := FindIntersections([]*RulingLine{h}, []*RulingLine{v}, 2.0)
+	got := mustFindIntersections(t, []*RulingLine{h}, []*RulingLine{v}, 2.0)
 	assert.Empty(t, got, "non-overlapping lines must not produce intersections")
 }
 
@@ -79,7 +79,7 @@ func TestFindIntersections_TolerantEndpoint(t *testing.T) {
 	h := newH(0, 50, 50)
 	v := newV(51.5, 0, 100)
 
-	got := FindIntersections([]*RulingLine{h}, []*RulingLine{v}, 2.0)
+	got := mustFindIntersections(t, []*RulingLine{h}, []*RulingLine{v}, 2.0)
 	require.Len(t, got, 1, "endpoint within tolerance must yield an intersection")
 }
 
@@ -99,7 +99,7 @@ func TestFindIntersections_2x2Grid(t *testing.T) {
 	v1 := newV(0, 0, 100)
 	v2 := newV(200, 0, 100)
 
-	got := FindIntersections([]*RulingLine{h1, h2}, []*RulingLine{v1, v2}, 2.0)
+	got := mustFindIntersections(t, []*RulingLine{h1, h2}, []*RulingLine{v1, v2}, 2.0)
 	sortIntersections(got)
 
 	require.Len(t, got, 4)
@@ -135,7 +135,7 @@ func TestFindIntersections_PartialHLines(t *testing.T) {
 	v1 := newV(0, 0, 100)
 	v2 := newV(200, 0, 100)
 
-	got := FindIntersections([]*RulingLine{h1, h2, h3}, []*RulingLine{v1, v2}, 2.0)
+	got := mustFindIntersections(t, []*RulingLine{h1, h2, h3}, []*RulingLine{v1, v2}, 2.0)
 
 	// Expected: h1∩v1, h1∩v2, h2∩v1 (h2 does not reach v2), h3∩v1, h3∩v2
 	assert.Len(t, got, 5, "partial H-line must not intersect out-of-range V-line")
@@ -156,7 +156,7 @@ func TestFindIntersections_NoDuplicates(t *testing.T) {
 	h2 := newH(0, 100, 50.9) // within 2pt of h1
 	v := newV(50, 0, 100)
 
-	got := FindIntersections([]*RulingLine{h1, h2}, []*RulingLine{v}, 2.0)
+	got := mustFindIntersections(t, []*RulingLine{h1, h2}, []*RulingLine{v}, 2.0)
 	// Both h1 and h2 cross v at approximately (50, 50), which after quantisation
 	// with tolerance=2 map to the same key. Only one should survive.
 	assert.Len(t, got, 1, "deduplicated intersections within tolerance")
@@ -168,9 +168,9 @@ func TestFindIntersections_EmptyInputs(t *testing.T) {
 	h := newH(0, 100, 50)
 	v := newV(50, 0, 100)
 
-	assert.Empty(t, FindIntersections(nil, []*RulingLine{v}, 2.0))
-	assert.Empty(t, FindIntersections([]*RulingLine{h}, nil, 2.0))
-	assert.Empty(t, FindIntersections(nil, nil, 2.0))
+	assert.Empty(t, mustFindIntersections(t, nil, []*RulingLine{v}, 2.0))
+	assert.Empty(t, mustFindIntersections(t, []*RulingLine{h}, nil, 2.0))
+	assert.Empty(t, mustFindIntersections(t, nil, nil, 2.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -493,4 +493,12 @@ func TestBuildGrid_ExistingAPIUnchanged(t *testing.T) {
 	assert.Equal(t, 2, grid.ColumnCount())
 	assert.NotNil(t, grid.GetCell(0, 0))
 	assert.NotNil(t, grid.GetCell(0, 1))
+}
+
+// mustFindIntersections is FindIntersections for inputs within its limits.
+func mustFindIntersections(t *testing.T, hLines, vLines []*RulingLine, tolerance float64) []Intersection {
+	t.Helper()
+	got, err := FindIntersections(hLines, vLines, tolerance)
+	require.NoError(t, err)
+	return got
 }

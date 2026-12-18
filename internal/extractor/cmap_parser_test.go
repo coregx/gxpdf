@@ -1,7 +1,11 @@
 package extractor
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -444,4 +448,131 @@ func BenchmarkCMapTable_GetUnicode(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_, _ = table.GetUnicode(uint16(i % 1000))
 	}
+}
+
+// A literal string ending in a backslash must not move the tokenizer past the
+// end of the data.
+func TestCMapParser_TrailingBackslashInLiteralString(t *testing.T) {
+	tests := []struct{ name, input string }{
+		{"empty string", "begincmap (\\"},
+		{"after text", "begincmap (abc\\"},
+		{"nested parenthesis", "begincmap ((nested\\"},
+		{"dictionary value", "begincmap /Registry (Adobe\\"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Cap the slice at its length so reading past the end panics
+			// even when the allocation has spare capacity.
+			data := []byte(tt.input)
+			data = data[:len(data):len(data)]
+			require.NotPanics(t, func() {
+				_, _ = ParseCMapStream(data)
+			})
+		})
+	}
+
+	t.Run("escaped parenthesis still skipped", func(t *testing.T) {
+		cmapData := `
+begincmap
+/CIDSystemInfo << /Registry (Adobe\)) /Ordering (UCS) >> def
+1 beginbfchar
+<0001> <0041>
+endbfchar
+endcmap
+`
+		table, err := ParseCMapStream([]byte(cmapData))
+		require.NoError(t, err)
+		unicode, ok := table.GetUnicode(0x0001)
+		assert.True(t, ok)
+		assert.Equal(t, 'A', unicode)
+	})
+}
+
+// TestCMapParser_LaterMappingWins checks applyCMapRanges against the obvious
+// implementation, writing every mapping in order, on random CMaps whose
+// bfchar and bfrange entries (scalar and array forms) overlap each other.
+func TestCMapParser_LaterMappingWins(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	// A code point outside the surrogate block, so the hex decodes to itself.
+	codePoint := func() rune { return rune(0x20 + rng.IntN(0xD000)) }
+	code := func() uint16 {
+		if rng.IntN(8) == 0 {
+			return uint16(rng.IntN(0x10000))
+		}
+		return uint16(rng.IntN(0x40)) // a small space, so entries overlap
+	}
+
+	for round := 0; round < 200; round++ {
+		var cmap strings.Builder
+		cmap.WriteString("begincmap\n")
+		want := NewCMapTable("want")
+		for section := rng.IntN(6); section >= 0; section-- {
+			switch rng.IntN(3) {
+			case 0:
+				cmap.WriteString("beginbfchar\n")
+				for i := rng.IntN(8); i >= 0; i-- {
+					src, dst := code(), codePoint()
+					fmt.Fprintf(&cmap, "<%04X> <%04X>\n", src, dst)
+					want.AddMapping(src, dst)
+				}
+				cmap.WriteString("endbfchar\n")
+			case 1:
+				cmap.WriteString("beginbfrange\n")
+				for i := rng.IntN(8); i >= 0; i-- {
+					low, high, dst := code(), code(), codePoint()
+					fmt.Fprintf(&cmap, "<%04X> <%04X> <%04X>\n", low, high, dst)
+					want.AddRangeMapping(low, high, dst)
+				}
+				cmap.WriteString("endbfrange\n")
+			default:
+				low := code()
+				high := low + uint16(rng.IntN(6))
+				if high < low {
+					high = low
+				}
+				fmt.Fprintf(&cmap, "beginbfrange\n<%04X> <%04X> [", low, high)
+				src := low
+				for i := rng.IntN(8); i >= 0; i-- {
+					dst := codePoint()
+					fmt.Fprintf(&cmap, "<%04X> ", dst)
+					if src <= high {
+						want.AddMapping(src, dst)
+						src++
+					}
+				}
+				cmap.WriteString("]\nendbfrange\n")
+			}
+		}
+		cmap.WriteString("endcmap\n")
+
+		table, err := ParseCMapStream([]byte(cmap.String()))
+		require.NoError(t, err)
+		require.Equal(t, want.mappings, table.mappings, "CMap:\n%s", cmap.String())
+	}
+}
+
+// Repeated full-width bfrange lines must not each write every code: 10,000
+// lines took over a minute when every line wrote its 65,536 codes.
+func TestCMapParser_RepeatedFullWidthRanges(t *testing.T) {
+	var cmap strings.Builder
+	cmap.WriteString("begincmap\n10000 beginbfrange\n")
+	for i := 0; i < 10_000; i++ {
+		cmap.WriteString("<0000> <FFFF> <0041>\n")
+	}
+	cmap.WriteString("<0000> <0000> <0042>\nendbfrange\nendcmap\n")
+
+	start := time.Now()
+	table, err := ParseCMapStream([]byte(cmap.String()))
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	assert.Equal(t, 65536, table.Size())
+	unicode, ok := table.GetUnicode(0x0000)
+	assert.True(t, ok)
+	assert.Equal(t, 'B', unicode, "the last mapping of a code wins")
+	unicode, ok = table.GetUnicode(0x0001)
+	assert.True(t, ok)
+	assert.Equal(t, 'B', unicode)
+	// Generous: the parse takes milliseconds; writing every code of every
+	// line took over a minute.
+	assert.Less(t, elapsed, 10*time.Second)
 }

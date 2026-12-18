@@ -4,6 +4,7 @@ package parser
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -81,6 +82,11 @@ type Reader struct {
 	// Object Stream cache for compressed objects (PDF 1.5+)
 	// Key: ObjStm object number, Value: map of contained objects
 	objStmCache map[int]map[int]PdfObject
+
+	// objStmFailures records the object streams that could not be loaded
+	// (key: ObjStm object number), so that each object they hold does not
+	// load them again. Guarded by mu; created on first use.
+	objStmFailures map[int]objectStreamFailure
 
 	// File access mutex (for seek and read operations)
 	fileMu sync.Mutex
@@ -443,6 +449,9 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 
 	visitedOffsets := make(map[int64]bool)
 	currentOffset := offset
+	// All sections share one entry budget (maxXRefEntries), so a long chain
+	// of sections cannot multiply the per-section work.
+	xrefBudget := maxXRefEntries
 
 	for depth := 0; currentOffset >= 0; depth++ {
 		// Depth limit check
@@ -457,7 +466,7 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 		visitedOffsets[currentOffset] = true
 
 		// Parse single xref section
-		localXRef, localTrailer, err := r.parseSingleXRef(currentOffset)
+		localXRef, localTrailer, err := r.parseSingleXRef(currentOffset, &xrefBudget)
 		if err != nil {
 			return fmt.Errorf("failed to parse xref at offset %d: %w", currentOffset, err)
 		}
@@ -474,7 +483,7 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 		if xrefStmOffset := localTrailer.GetInteger("XRefStm"); xrefStmOffset > 0 {
 			if !visitedOffsets[xrefStmOffset] {
 				visitedOffsets[xrefStmOffset] = true
-				stmXRef, _, err := r.parseSingleXRef(xrefStmOffset)
+				stmXRef, _, err := r.parseSingleXRef(xrefStmOffset, &xrefBudget)
 				if err != nil {
 					return fmt.Errorf("failed to parse /XRefStm at offset %d: %w", xrefStmOffset, err)
 				}
@@ -499,7 +508,8 @@ func (r *Reader) parseXRefAndTrailer(offset int64) error {
 
 // parseSingleXRef parses a single cross-reference section (table or stream)
 // at the given file offset and returns the xref table and trailer dictionary.
-func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) {
+// The entries it declares are taken from xrefBudget.
+func (r *Reader) parseSingleXRef(offset int64, xrefBudget *int) (*XRefTable, *Dictionary, error) {
 	// Adjust offset for any leading whitespace before %PDF- header
 	adjustedOffset := r.adjustOffset(offset)
 
@@ -529,7 +539,7 @@ func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) 
 	}
 
 	if isXRefStream {
-		xrefTable, err := r.parseXRefStream(adjustedOffset)
+		xrefTable, err := r.parseXRefStream(adjustedOffset, xrefBudget)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to parse xref stream: %w", err)
 		}
@@ -538,6 +548,7 @@ func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) 
 
 	// Parse traditional xref table
 	parser := NewParser(r.src)
+	parser.xrefBudget = xrefBudget
 	xrefTable, err := parser.ParseXRef()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse xref table: %w", err)
@@ -554,8 +565,9 @@ func (r *Reader) parseSingleXRef(offset int64) (*XRefTable, *Dictionary, error) 
 //  4. Parsing binary xref entries
 //
 // Reference: PDF 1.7 specification, Section 7.5.8.
-func (r *Reader) parseXRefStream(xrefOffset int64) (*XRefTable, error) {
+func (r *Reader) parseXRefStream(xrefOffset int64, xrefBudget *int) (*XRefTable, error) {
 	parser := NewParser(r.src)
+	parser.xrefBudget = xrefBudget
 	xrefTable, err := parser.ParseXRefStreamWithFileAccess(r.src, xrefOffset)
 	if err != nil {
 		return nil, err
@@ -849,14 +861,121 @@ func (r *Reader) scanDirection(startOffset int64, pattern []byte, maxSize int, f
 	return obj
 }
 
+// maxObjectStreamDecodeDepth bounds how many object streams may be decoded
+// inside each other. Decoding an object stream resolves its /Filter and
+// /DecodeParms, which may be compressed objects stored in another object
+// stream, whose decoding may in turn need a third one. Writers do not
+// compress those entries, so real files need a level or two. Without a bound
+// a chain of streams, each needing the next one to decode, recursed once per
+// stream, and the work grew with the square of the chain length.
+const maxObjectStreamDecodeDepth = 16
+
+// objectStreamDecodeStackKey is the context key of the innermost
+// objectStreamDecodeFrame.
+type objectStreamDecodeStackKey struct{}
+
+// objectStreamDecodeFrame is an object stream whose decoding is in progress.
+// The frames of one resolution form a linked list from the innermost stream
+// outward, so entering a level does not copy the levels above it.
+type objectStreamDecodeFrame struct {
+	objStmNum int
+	depth     int
+	outer     *objectStreamDecodeFrame
+}
+
+// enterObjectStreamDecode returns ctx with objStmNum pushed onto the stack of
+// object streams being decoded. It fails if objStmNum is already being
+// decoded (its decoding depends on itself) or the stack is full.
+func enterObjectStreamDecode(ctx context.Context, objStmNum int) (context.Context, error) {
+	outer, _ := ctx.Value(objectStreamDecodeStackKey{}).(*objectStreamDecodeFrame)
+	for frame := outer; frame != nil; frame = frame.outer {
+		if frame.objStmNum == objStmNum {
+			return nil, fmt.Errorf("circular decode dependency through ObjStm %d", objStmNum)
+		}
+	}
+	depth := 1
+	if outer != nil {
+		depth = outer.depth + 1
+	}
+	if depth > maxObjectStreamDecodeDepth {
+		return nil, &objectStreamDepthError{objStmNum: objStmNum}
+	}
+	frame := &objectStreamDecodeFrame{objStmNum: objStmNum, depth: depth, outer: outer}
+	return context.WithValue(ctx, objectStreamDecodeStackKey{}, frame), nil
+}
+
+// objectStreamDecodeDepth returns the number of object streams being decoded
+// in ctx, the innermost included.
+func objectStreamDecodeDepth(ctx context.Context) int {
+	if frame, ok := ctx.Value(objectStreamDecodeStackKey{}).(*objectStreamDecodeFrame); ok {
+		return frame.depth
+	}
+	return 0
+}
+
+// objectStreamDepthError reports that decoding an object stream needs more
+// than maxObjectStreamDecodeDepth object streams decoded inside each other.
+type objectStreamDepthError struct {
+	objStmNum int
+}
+
+func (e *objectStreamDepthError) Error() string {
+	return fmt.Sprintf("%v: decoding ObjStm %d needs more than %d nested object streams",
+		ErrResourceLimitExceeded, e.objStmNum, maxObjectStreamDecodeDepth)
+}
+
+func (e *objectStreamDepthError) Unwrap() error { return ErrResourceLimitExceeded }
+
+// objectStreamFailure is why an object stream could not be loaded.
+type objectStreamFailure struct {
+	err error
+	// minDepth is the shallowest decode depth at which err holds. Most
+	// failures hold at every depth. A failure caused by
+	// maxObjectStreamDecodeDepth holds only from the depth it occurred at:
+	// entered from fewer outer streams, the stream has more depth left.
+	minDepth int
+}
+
+// objectStreamFailed returns the recorded failure of object stream objStmNum
+// when it holds at depth.
+func (r *Reader) objectStreamFailed(objStmNum, depth int) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if failure, ok := r.objStmFailures[objStmNum]; ok && depth >= failure.minDepth {
+		return failure.err
+	}
+	return nil
+}
+
+// recordObjectStreamFailure records that object stream objStmNum, entered at
+// depth, failed to load with err. A cancelled or expired ctx is not a failure
+// of the stream and is not recorded.
+func (r *Reader) recordObjectStreamFailure(ctx context.Context, objStmNum, depth int, err error) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	minDepth := 1
+	var depthErr *objectStreamDepthError
+	if errors.As(err, &depthErr) {
+		minDepth = depth
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if previous, ok := r.objStmFailures[objStmNum]; ok && previous.minDepth <= minDepth {
+		return
+	}
+	if r.objStmFailures == nil {
+		r.objStmFailures = make(map[int]objectStreamFailure)
+	}
+	r.objStmFailures[objStmNum] = objectStreamFailure{err: err, minDepth: minDepth}
+}
+
 // getCompressedObjectWithContext retrieves a compressed object from an Object Stream (PDF 1.5+).
 //
 // Compressed objects are stored in special stream objects (Type /ObjStm) along
 // with other objects for space efficiency.
 //
 // Reference: PDF 1.7 specification, Section 7.5.7 (Object Streams).
-type objectStreamDecodeStackKey struct{}
-
 func (r *Reader) getCompressedObjectWithContext(
 	ctx context.Context,
 	objectNum int,
@@ -866,16 +985,10 @@ func (r *Reader) getCompressedObjectWithContext(
 	// entry.Generation contains the index within that ObjStm
 	objStmNum := int(entry.Offset)
 	objIndex := entry.Generation
-	decodeStack, _ := ctx.Value(objectStreamDecodeStackKey{}).(map[int]struct{})
-	if _, recursive := decodeStack[objStmNum]; recursive {
-		return nil, fmt.Errorf("circular decode dependency through ObjStm %d", objStmNum)
+	ctx, err := enterObjectStreamDecode(ctx, objStmNum)
+	if err != nil {
+		return nil, err
 	}
-	nextDecodeStack := make(map[int]struct{}, len(decodeStack)+1)
-	for number := range decodeStack {
-		nextDecodeStack[number] = struct{}{}
-	}
-	nextDecodeStack[objStmNum] = struct{}{}
-	ctx = context.WithValue(ctx, objectStreamDecodeStackKey{}, nextDecodeStack)
 
 	// Check if we've already parsed this ObjStm (read lock)
 	r.mu.RLock()
@@ -889,6 +1002,60 @@ func (r *Reader) getCompressedObjectWithContext(
 	}
 	r.mu.RUnlock()
 
+	// An object stream that failed to load fails every object it holds; it is
+	// not loaded again for each of them, which would multiply the work of a
+	// stream that decodes to the limit before failing.
+	depth := objectStreamDecodeDepth(ctx)
+	if err := r.objectStreamFailed(objStmNum, depth); err != nil {
+		return nil, err
+	}
+	objStmObjects, err := r.loadObjectStream(ctx, objStmNum)
+	if err != nil {
+		r.recordObjectStreamFailure(ctx, objStmNum, depth, err)
+		return nil, err
+	}
+
+	// Resolve and decode without holding the cache lock: stream decode controls
+	// may themselves be indirect objects and therefore need GetObjectWithContext.
+	// Concurrent callers may parse the same immutable ObjStm, then converge on
+	// the first cached result below.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cached, exists := r.objStmCache[objStmNum]; exists {
+		obj, found := cached[objectNum]
+		if !found {
+			return nil, fmt.Errorf("object %d not found in ObjStm %d at index %d", objectNum, objStmNum, objIndex)
+		}
+		return obj, nil
+	}
+
+	// Cache the parsed objects.
+	r.objStmCache[objStmNum] = objStmObjects
+
+	// Also cache the stream's objects in objectCache, but only those that the
+	// cross-reference table places in this stream. A stream may hold objects
+	// that a later update replaced, or numbers the table gives to objects
+	// elsewhere; caching them would make GetObject return them instead of the
+	// objects the table names, depending on which object was read first.
+	// pdf.js (XRef.fetchCompressed) caches by the same rule.
+	for objNum, obj := range objStmObjects {
+		if entry, ok := r.xrefTable.GetEntry(objNum); ok &&
+			entry.Type == XRefEntryCompressed && int(entry.Offset) == objStmNum {
+			r.objectCache[objNum] = obj
+		}
+	}
+
+	// Return the requested object
+	obj, ok := objStmObjects[objectNum]
+	if !ok {
+		return nil, fmt.Errorf("object %d not found in ObjStm %d (contains %d objects)", objectNum, objStmNum, len(objStmObjects))
+	}
+
+	return obj, nil
+}
+
+// loadObjectStream reads, decodes and parses object stream objStmNum.
+func (r *Reader) loadObjectStream(ctx context.Context, objStmNum int) (map[int]PdfObject, error) {
 	// Load the ObjStm object (it must be in-use, not compressed itself)
 	objStmEntry, ok := r.xrefTable.GetEntry(objStmNum)
 	if !ok {
@@ -959,36 +1126,7 @@ func (r *Reader) getCompressedObjectWithContext(
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse ObjStm %d: %w", objStmNum, err)
 	}
-
-	// Resolve and decode without holding the cache lock: stream decode controls
-	// may themselves be indirect objects and therefore need GetObjectWithContext.
-	// Concurrent callers may parse the same immutable ObjStm, then converge on
-	// the first cached result below.
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if cached, exists := r.objStmCache[objStmNum]; exists {
-		obj, found := cached[objectNum]
-		if !found {
-			return nil, fmt.Errorf("object %d not found in ObjStm %d at index %d", objectNum, objStmNum, objIndex)
-		}
-		return obj, nil
-	}
-
-	// Cache the parsed objects.
-	r.objStmCache[objStmNum] = objStmObjects
-
-	// Also cache each individual object in objectCache
-	for objNum, obj := range objStmObjects {
-		r.objectCache[objNum] = obj
-	}
-
-	// Return the requested object
-	obj, ok := objStmObjects[objectNum]
-	if !ok {
-		return nil, fmt.Errorf("object %d not found in ObjStm %d (contains %d objects)", objectNum, objStmNum, len(objStmObjects))
-	}
-
-	return obj, nil
+	return objStmObjects, nil
 }
 
 // decodeStream decodes a stream object based on its filters.

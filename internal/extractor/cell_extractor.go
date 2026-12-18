@@ -3,6 +3,7 @@ package extractor
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -18,6 +19,11 @@ import (
 type CellExtractor struct {
 	textElements []*TextElement
 	assigned     map[*TextElement]bool
+	// centers indexes textElements by center point, so a search reads only
+	// the elements in its bounds instead of every element of the page: a
+	// table has a cell for about every few elements, so scanning all of them
+	// per cell was quadratic in the page. Built on the first search.
+	centers *centerIndex
 	// gridRows stores Y coordinates of grid row boundaries (sorted ascending).
 	// Used for grid-aware visual grouping: elements are only grouped if
 	// they don't cross a grid row boundary. This prevents grouping sections
@@ -97,7 +103,8 @@ func (ce *CellExtractor) FindElementsInBounds(bounds Rectangle) []*TextElement {
 		bounds.Height+2*CellBoundsPadding,
 	)
 
-	for _, elem := range ce.textElements {
+	for _, i := range ce.index().within(expanded.X, expanded.Right(), expanded.Y, expanded.Top()) {
+		elem := ce.textElements[i]
 		if ce.assigned[elem] {
 			continue
 		}
@@ -119,6 +126,23 @@ func (ce *CellExtractor) FindElementsInBounds(bounds Rectangle) []*TextElement {
 	return result
 }
 
+// index returns the center index of textElements, building it on first use.
+func (ce *CellExtractor) index() *centerIndex {
+	if ce.centers == nil {
+		ce.centers = newCenterIndex(ce.textElements)
+	}
+	return ce.centers
+}
+
+// orInf returns v, or inf when v is NaN. A NaN bound filters nothing in the
+// continuation search's comparisons, as an infinite one does in a range.
+func orInf(v, inf float64) float64 {
+	if math.IsNaN(v) {
+		return inf
+	}
+	return v
+}
+
 // expandWithContinuations adds text elements that are visually connected
 // to already-found elements but outside cell bounds. Only expands within
 // the same grid row band (between two consecutive grid row Y coordinates).
@@ -132,7 +156,19 @@ func (ce *CellExtractor) expandWithContinuations(found []*TextElement, bounds Re
 	gridBandMin, gridBandMax := ce.findGridBand(bounds.Y, bounds.Y+bounds.Height)
 
 	var added []*TextElement
-	for _, elem := range ce.textElements {
+	// The tests below let a NaN center or band bound through, so the elements
+	// with a NaN center are candidates too, and a NaN band bound searches
+	// without that bound. The X bounds are numbers: found holds an element,
+	// which no NaN X bound would have let FindElementsInBounds find.
+	ix := ce.index()
+	candidates := ix.within(bounds.X-1, bounds.X+bounds.Width+1,
+		orInf(gridBandMin, math.Inf(-1)), orInf(gridBandMax, math.Inf(1)))
+	if len(ix.nan) > 0 {
+		candidates = append(candidates, ix.nan...)
+		slices.Sort(candidates)
+	}
+	for _, i := range candidates {
+		elem := ce.textElements[i]
 		if ce.assigned[elem] || foundSet[elem] {
 			continue
 		}

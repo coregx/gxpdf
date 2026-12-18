@@ -2,6 +2,7 @@ package extractor
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -117,11 +118,17 @@ func (cp *ContentParser) ParseOperators() ([]*Operator, error) {
 	return operators, nil
 }
 
-// tokenToObject converts a token to a PDF object. The lexer has already
-// restricted numeric tokens to PDF decimal syntax.
+// tokenToObject converts a token to a PDF object.
+func (cp *ContentParser) tokenToObject(token parser.Token) (parser.PdfObject, error) {
+	return cp.tokenToObjectAtDepth(token, 0)
+}
+
+// tokenToObjectAtDepth converts a token enclosed in depth arrays or
+// dictionaries to a PDF object. The lexer has already restricted numeric
+// tokens to PDF decimal syntax.
 //
 //nolint:cyclop // Token type checking requires many cases
-func (cp *ContentParser) tokenToObject(token parser.Token) (parser.PdfObject, error) {
+func (cp *ContentParser) tokenToObjectAtDepth(token parser.Token, depth int) (parser.PdfObject, error) {
 	switch token.Type {
 	case parser.TokenNull:
 		return parser.NewNull(), nil
@@ -159,7 +166,7 @@ func (cp *ContentParser) tokenToObject(token parser.Token) (parser.PdfObject, er
 
 	case parser.TokenArrayStart:
 		// Parse array elements until ArrayEnd token
-		return cp.parseArray()
+		return cp.parseArrayAtDepth(depth + 1)
 
 	case parser.TokenArrayEnd:
 		// ARRAY_END should only appear inside parseArray(), not at top level
@@ -168,7 +175,7 @@ func (cp *ContentParser) tokenToObject(token parser.Token) (parser.PdfObject, er
 
 	case parser.TokenDictStart:
 		// For dictionaries, parse dict elements until DictEnd token
-		return cp.parseDictionary()
+		return cp.parseDictionaryAtDepth(depth + 1)
 
 	case parser.TokenDictEnd:
 		// Similar to ARRAY_END, should only appear inside parseDictionary()
@@ -179,11 +186,15 @@ func (cp *ContentParser) tokenToObject(token parser.Token) (parser.PdfObject, er
 	}
 }
 
-// parseArray parses an array from the content stream.
+// parseArrayAtDepth parses an array from the content stream. depth counts the
+// array itself and the containers enclosing it.
 //
 // Assumes TokenArrayStart has already been consumed.
 // Reads tokens until TokenArrayEnd is found.
-func (cp *ContentParser) parseArray() (parser.PdfObject, error) {
+func (cp *ContentParser) parseArrayAtDepth(depth int) (parser.PdfObject, error) {
+	if err := parser.CheckObjectNestingDepth(depth); err != nil {
+		return nil, err
+	}
 	arr := parser.NewArray()
 
 	for {
@@ -202,7 +213,10 @@ func (cp *ContentParser) parseArray() (parser.PdfObject, error) {
 		}
 
 		// Convert token to object and add to array
-		obj, err := cp.tokenToObject(token)
+		obj, err := cp.tokenToObjectAtDepth(token, depth)
+		if errors.Is(err, parser.ErrObjectNestingLimit) {
+			return nil, err // returned as is, not wrapped once per level
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse array element: %w", err)
 		}
@@ -211,11 +225,15 @@ func (cp *ContentParser) parseArray() (parser.PdfObject, error) {
 	}
 }
 
-// parseDictionary parses a dictionary from the content stream.
+// parseDictionaryAtDepth parses a dictionary from the content stream. depth
+// counts the dictionary itself and the containers enclosing it.
 //
 // Assumes TokenDictStart has already been consumed.
 // Reads key-value pairs until TokenDictEnd is found.
-func (cp *ContentParser) parseDictionary() (parser.PdfObject, error) {
+func (cp *ContentParser) parseDictionaryAtDepth(depth int) (parser.PdfObject, error) {
+	if err := parser.CheckObjectNestingDepth(depth); err != nil {
+		return nil, err
+	}
 	dict := parser.NewDictionary()
 
 	for {
@@ -255,7 +273,10 @@ func (cp *ContentParser) parseDictionary() (parser.PdfObject, error) {
 		}
 
 		// Convert value token to object
-		valueObj, err := cp.tokenToObject(valueToken)
+		valueObj, err := cp.tokenToObjectAtDepth(valueToken, depth)
+		if errors.Is(err, parser.ErrObjectNestingLimit) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse dictionary value: %w", err)
 		}

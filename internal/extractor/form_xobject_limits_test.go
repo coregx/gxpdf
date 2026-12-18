@@ -169,3 +169,94 @@ func TestFormXObject_RepeatedInvocationsUseCachedContent(t *testing.T) {
 		t.Errorf("font cache entries = %d, want 1", len(extractor.fontCache))
 	}
 }
+
+// TestFormXObject_OperatorBudget covers the operators run inside Forms. The
+// Form below runs five operators (BT, Tf, Td, Tj, ET), so the page runs
+// fifteen; the page's own operators do not count.
+func TestFormXObject_OperatorBudget(t *testing.T) {
+	forms := map[string]string{"X": "BT /F1 12 Tf 72 700 Td (A) Tj ET"}
+	tests := []struct {
+		name    string
+		page    string
+		limit   int
+		want    string
+		wantErr bool
+	}{
+		{name: "default limit", page: "/X Do /X Do /X Do", want: "AAA"},
+		{name: "operators fill the limit", page: "/X Do /X Do /X Do", limit: 15, want: "AAA"},
+		{name: "one operator over the limit", page: "/X Do /X Do /X Do", limit: 14, wantErr: true},
+		{
+			name:  "page operators do not count",
+			page:  strings.Repeat("q Q ", 10) + "/X Do",
+			limit: 5,
+			want:  "A",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			extractor := NewTextExtractor(formPage(t, tt.page, forms, []string{"X"}))
+			extractor.formOperatorLimit = tt.limit
+			// The count is per page: a second extraction starts from zero.
+			for range 2 {
+				elements, err := extractorWithin(t, extractor)
+				if tt.wantErr {
+					if !errors.Is(err, ErrResourceLimitExceeded) {
+						t.Fatalf("ExtractFromPage error = %v, want ErrResourceLimitExceeded", err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("ExtractFromPage: %v", err)
+				}
+				if got := joinedText(elements); got != tt.want {
+					t.Fatalf("text = %q, want %q", got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// TestTextElementBudget covers the text runs of a page, from its own content
+// and from its Forms.
+func TestTextElementBudget(t *testing.T) {
+	forms := map[string]string{"X": "BT /F1 12 Tf 72 700 Td (A) Tj ET"}
+	threeRuns := "BT /F1 12 Tf 72 700 Td (A) Tj 72 0 Td (B) Tj 72 0 Td (C) Tj ET"
+	tests := []struct {
+		name    string
+		page    string
+		limit   int
+		want    string
+		wantErr bool
+	}{
+		{name: "default limit", page: threeRuns, want: "ABC"},
+		{name: "runs fill the limit", page: threeRuns, limit: 3, want: "ABC"},
+		{name: "one run over the limit", page: threeRuns, limit: 2, wantErr: true},
+		{name: "Form runs fill the limit", page: "/X Do /X Do", limit: 2, want: "AA"},
+		{name: "Form runs one over the limit", page: "/X Do /X Do", limit: 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			extractor := NewTextExtractor(formPage(t, tt.page, forms, []string{"X"}))
+			extractor.textElementLimit = tt.limit
+			for range 2 {
+				elements, err := extractorWithin(t, extractor)
+				if tt.wantErr {
+					if !errors.Is(err, ErrResourceLimitExceeded) {
+						t.Fatalf("ExtractFromPage error = %v, want ErrResourceLimitExceeded", err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("ExtractFromPage: %v", err)
+				}
+				var texts []string
+				for _, element := range elements {
+					texts = append(texts, element.Text)
+				}
+				if got := strings.Join(texts, ""); got != tt.want {
+					t.Fatalf("text = %q, want %q", got, tt.want)
+				}
+			}
+		})
+	}
+}

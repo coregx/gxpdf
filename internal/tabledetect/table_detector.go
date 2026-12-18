@@ -2,6 +2,7 @@
 package tabledetect
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/coregx/gxpdf/internal/extractor"
@@ -260,9 +261,14 @@ func (td *DefaultTableDetector) detectLattice(
 
 	// Build grid from ruling line intersections (ADR-005).
 	// Falls back to sorted-coordinate grid if intersection method fails.
+	// A processing limit is not a failure to fall back from: the fallback
+	// grid of the same lines is no smaller.
 	grid, err := td.gridBuilder.BuildGridFromIntersections(hLines, vLines)
-	if err != nil {
+	if err != nil && !errors.Is(err, extractor.ErrResourceLimitExceeded) {
 		grid, err = td.gridBuilder.BuildGrid(rulingLines)
+	}
+	if errors.Is(err, extractor.ErrResourceLimitExceeded) {
+		return nil, err
 	}
 	if err != nil {
 		return td.detectStream(textElements)

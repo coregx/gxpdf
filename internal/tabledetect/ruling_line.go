@@ -5,8 +5,10 @@
 package tabledetect
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/coregx/gxpdf/internal/extractor"
 )
@@ -327,26 +329,23 @@ func (d *DefaultRulingLineDetector) mergeGroup(lines []*RulingLine, isHorizontal
 	return result
 }
 
-// sortLines sorts lines by their position on the main axis.
+// sortLines sorts lines by their position on the main axis, keeping the order
+// of lines at the same position (NaN first).
+//
+// A bubble sort did this before, quadratic in the lines of a group: a row of
+// dashes is one group, and 12,800 dashes on each of 20 rows took seconds.
+// The bubble sort was stable too, so the order is the same except for NaN
+// positions, which it left wherever its comparisons happened to.
 func (d *DefaultRulingLineDetector) sortLines(lines []*RulingLine, isHorizontal bool) {
-	// Simple bubble sort (small arrays)
-	n := len(lines)
-	for i := 0; i < n-1; i++ {
-		for j := 0; j < n-i-1; j++ {
-			var swap bool
-			if isHorizontal {
-				// Sort by X coordinate
-				swap = lines[j].Start.X > lines[j+1].Start.X
-			} else {
-				// Sort by Y coordinate
-				swap = lines[j].Start.Y > lines[j+1].Start.Y
-			}
-
-			if swap {
-				lines[j], lines[j+1] = lines[j+1], lines[j]
-			}
+	position := func(line *RulingLine) float64 {
+		if isHorizontal {
+			return line.Start.X
 		}
+		return line.Start.Y
 	}
+	slices.SortStableFunc(lines, func(a, b *RulingLine) int {
+		return cmp.Compare(position(a), position(b))
+	})
 }
 
 // mergeAdjacent merges adjacent overlapping lines.

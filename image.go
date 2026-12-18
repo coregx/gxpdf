@@ -1,6 +1,8 @@
 package gxpdf
 
 import (
+	"errors"
+	"fmt"
 	"image"
 
 	"github.com/coregx/gxpdf/internal/models/types"
@@ -72,7 +74,7 @@ func (img *Image) Name() string {
 //	    log.Fatal(err)
 //	}
 func (img *Image) SaveToFile(path string) error {
-	return img.internal.SaveToFile(path)
+	return imageLimitError(img.internal.SaveToFile(path))
 }
 
 // ToGoImage converts the image to Go's standard image.Image.
@@ -89,7 +91,17 @@ func (img *Image) SaveToFile(path string) error {
 //	// Process with Go image libraries
 //	resized := resize.Resize(100, 100, goImg, resize.Lanczos3)
 func (img *Image) ToGoImage() (image.Image, error) {
-	return img.internal.ToGoImage()
+	goImg, err := img.internal.ToGoImage()
+	return goImg, imageLimitError(err)
+}
+
+// imageLimitError marks an image too large to decode with
+// ErrResourceLimitExceeded, the sentinel of every processing limit.
+func imageLimitError(err error) error {
+	if errors.Is(err, types.ErrImageTooLarge) {
+		return fmt.Errorf("%w: %w", ErrResourceLimitExceeded, err)
+	}
+	return err
 }
 
 // String returns a string representation of the image.

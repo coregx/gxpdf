@@ -1,8 +1,10 @@
 package extractor
 
 import (
+	"strings"
 	"testing"
 
+	gxparser "github.com/coregx/gxpdf/internal/parser"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -232,4 +234,40 @@ func TestContentParser_SkipsInlineImage(t *testing.T) {
 		names = append(names, op.Name)
 	}
 	assert.Equal(t, []string{"q", "BI", "ID", "Q", "BT", "Tf", "ET"}, names)
+}
+
+func TestContentParser_NestingDepthLimit(t *testing.T) {
+	nestedArrays := func(n int) string {
+		return strings.Repeat("[", n) + strings.Repeat("]", n) + " TJ"
+	}
+	nestedDicts := func(n int) string {
+		return "/Tag " + strings.Repeat("<< /K ", n) + "0" + strings.Repeat(" >>", n) + " BDC"
+	}
+
+	tests := []struct {
+		name    string
+		content string
+		wantErr bool
+	}{
+		{"arrays at limit", nestedArrays(gxparser.MaxObjectNestingDepth), false},
+		{"arrays over limit", nestedArrays(gxparser.MaxObjectNestingDepth + 1), true},
+		{"dicts at limit", nestedDicts(gxparser.MaxObjectNestingDepth), false},
+		{"dicts over limit", nestedDicts(gxparser.MaxObjectNestingDepth + 1), true},
+		{"very deep arrays", nestedArrays(100_000), true},
+		{"very deep dicts", nestedDicts(100_000), true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewContentParser([]byte(tt.content)).ParseOperators()
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, gxparser.ErrObjectNestingLimit)
+			require.ErrorIs(t, err, ErrResourceLimitExceeded)
+			assert.NotContains(t, err.Error(), "failed to parse array element")
+			assert.NotContains(t, err.Error(), "failed to parse dictionary value")
+		})
+	}
 }

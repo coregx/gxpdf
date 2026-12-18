@@ -61,9 +61,27 @@ const maxXObjectDepth = 8
 // invocations are cheap because parsed Form content is cached per page.
 const maxFormInvocationsPerPage = 100_000
 
+// maxFormOperatorsPerPage bounds the operators run inside Form XObjects on one
+// page, across all invocations. maxFormInvocationsPerPage bounds how often
+// Forms run, not what a run costs: a Form of a few thousand operators,
+// reached through a few nested Forms that each invoke the next ten times,
+// runs its operators up to that many times from a file of a few kilobytes.
+// Across the reference corpus (898 files, 4,666 pages) a page runs at most
+// 105,680 operators in Forms.
+const maxFormOperatorsPerPage = 10_000_000
+
+// maxTextElementsPerPage bounds the text runs extracted from one page. The
+// decode limit lets a content stream reach 64 MiB, room for over ten million
+// text-showing operators, and every run is kept in memory with its geometry
+// until the page is done. Across the reference corpus a page has at most
+// 36,845 runs.
+const maxTextElementsPerPage = 500_000
+
 // ErrResourceLimitExceeded is returned when content exceeds a processing
-// limit that protects against maliciously crafted or corrupted documents.
-var ErrResourceLimitExceeded = errors.New("extractor: content exceeds processing limits")
+// limit that protects against maliciously crafted or corrupted documents. It
+// is parser.ErrResourceLimitExceeded, so parser and extractor limits share one
+// sentinel.
+var ErrResourceLimitExceeded = parser.ErrResourceLimitExceeded
 
 // TextExtractor extracts text with positional information from PDF pages.
 //
@@ -114,6 +132,13 @@ type TextExtractor struct {
 	formOperators map[*parser.Stream][]*Operator
 	// formInvocations counts Form invocations; see maxFormInvocationsPerPage.
 	formInvocations int
+	// formOperatorsRun counts operators run inside Forms; see
+	// maxFormOperatorsPerPage.
+	formOperatorsRun int
+	// formOperatorLimit and textElementLimit replace maxFormOperatorsPerPage
+	// and maxTextElementsPerPage when nonzero, so tests can reach them.
+	formOperatorLimit int
+	textElementLimit  int
 	// cycleLogged ensures a cyclic Form graph is logged once per page.
 	cycleLogged bool
 	// limitErr is set when a processing limit is hit; processing of the page
@@ -204,6 +229,7 @@ func (te *TextExtractor) ExtractFromPage(pageNum int) ([]*TextElement, error) {
 	te.activeForms = make(map[*parser.Stream]struct{})
 	te.formOperators = make(map[*parser.Stream][]*Operator)
 	te.formInvocations = 0
+	te.formOperatorsRun = 0
 	te.cycleLogged = false
 	te.limitErr = nil
 
@@ -287,20 +313,37 @@ func mergeAdjacentElements(elements []*TextElement) []*TextElement {
 
 	merged := make([]*TextElement, 0, len(elements))
 	current := elements[0]
+	// texts holds the texts of the run that current covers once it has more
+	// than one element. They are joined once, when the run is committed:
+	// joining at every merge copied the run so far each time, which is
+	// quadratic in the length of the run, and one run may hold every glyph of
+	// a page.
+	var texts []string
+	commit := func() {
+		if len(texts) > 0 {
+			current.Text = strings.Join(texts, "")
+			texts = texts[:0]
+		}
+		merged = append(merged, current)
+	}
 
 	for _, next := range elements[1:] {
 		// Determine whether 'next' should be merged into 'current'.
 		if canMerge(current, next) {
+			if len(texts) == 0 {
+				texts = append(texts, current.Text)
+			}
+			texts = append(texts, next.Text)
 			current = mergedTextRun(current, next)
 		} else {
 			// Word boundary — commit the current run and start a new one.
-			merged = append(merged, current)
+			commit()
 			current = next
 		}
 	}
 
 	// Commit the last run.
-	merged = append(merged, current)
+	commit()
 	return merged
 }
 
@@ -363,14 +406,16 @@ func canMerge(a, b *TextElement) bool {
 	return gap <= threshold
 }
 
+// mergedTextRun returns the run of a followed by b without its text, which
+// mergeAdjacentElements sets when the run ends. canMerge reads only the
+// geometry and the font of a run.
 func mergedTextRun(a, b *TextElement) *TextElement {
 	minX := math.Min(a.Left(), b.Left())
 	minY := math.Min(a.Bottom(), b.Bottom())
 	maxX := math.Max(a.Right(), b.Right())
 	maxY := math.Max(a.Top(), b.Top())
 	merged := &TextElement{
-		Text: a.Text + b.Text,
-		X:    minX, Y: minY, Width: maxX - minX, Height: maxY - minY,
+		X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY,
 		FontName: a.FontName, FontSize: a.FontSize,
 		preciseWidth: a.preciseWidth && b.preciseWidth,
 	}
@@ -554,76 +599,9 @@ func hasTrailingWhitespace(text string) bool {
 	return unicode.IsSpace(r)
 }
 
-// getPageContent retrieves and decodes the content stream(s) for a page.
-//
-// A page can have a single content stream or an array of content streams.
-// We concatenate all streams and return the decoded content.
-//
-//nolint:cyclop // PDF page content handling requires checking multiple cases
+// getPageContent returns the decoded content of page (see pageContent).
 func (te *TextExtractor) getPageContent(page *parser.Dictionary) ([]byte, error) {
-	contentsObj := page.Get("Contents")
-	if contentsObj == nil {
-		// No content stream - empty page
-		return []byte{}, nil
-	}
-
-	// Resolve if it's an indirect reference
-	if ref, ok := contentsObj.(*parser.IndirectReference); ok {
-		resolved, err := te.reader.GetObjectWithContext(te.ctx, ref.Number)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve contents reference: %w", err)
-		}
-		contentsObj = resolved
-	}
-
-	var allContent []byte
-
-	// Check if it's a single stream or an array of streams
-	switch obj := contentsObj.(type) {
-	case *parser.Stream:
-		// Single stream
-		content, err := te.decodeStream(obj)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode content stream: %w", err)
-		}
-		allContent = content
-
-	case *parser.Array:
-		// Array of streams - concatenate them
-		for i := 0; i < obj.Len(); i++ {
-			streamRef := obj.Get(i)
-			if streamRef == nil {
-				return nil, fmt.Errorf("content stream %d is null", i)
-			}
-
-			// Resolve indirect reference
-			if ref, ok := streamRef.(*parser.IndirectReference); ok {
-				resolved, err := te.reader.GetObjectWithContext(te.ctx, ref.Number)
-				if err != nil {
-					return nil, fmt.Errorf("failed to resolve content stream %d: %w", i, err)
-				}
-				streamRef = resolved
-			}
-
-			// Decode stream
-			stream, ok := streamRef.(*parser.Stream)
-			if !ok {
-				return nil, fmt.Errorf("content stream %d is %T, want Stream", i, streamRef)
-			}
-			content, err := te.decodeStream(stream)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decode content stream %d: %w", i, err)
-			}
-			allContent = append(allContent, content...)
-			// Add space between streams for safety
-			allContent = append(allContent, ' ')
-		}
-
-	default:
-		return nil, fmt.Errorf("unexpected Contents type: %T", obj)
-	}
-
-	return allContent, nil
+	return pageContent(te.ctx, te.reader, page)
 }
 
 // decodeStream delegates to the parser's canonical bounded filter pipeline.
@@ -819,7 +797,11 @@ func (te *TextExtractor) processOperator(op *Operator) {
 // This creates a TextElement with the current position from the text matrix.
 // The text is decoded from glyph bytes to Unicode using the current font's CMap/encoding.
 func (te *TextExtractor) addTextBytes(glyphBytes []byte) {
-	if len(glyphBytes) == 0 {
+	if len(glyphBytes) == 0 || te.limitErr != nil {
+		return
+	}
+	if limit := limitOrDefault(te.textElementLimit, maxTextElementsPerPage); len(te.elements) >= limit {
+		te.limitErr = fmt.Errorf("%w: more than %d text runs on the page", ErrResourceLimitExceeded, limit)
 		return
 	}
 
@@ -948,8 +930,9 @@ func (te *TextExtractor) processTextArray(arr *parser.Array) {
 // Bounds (the Form graph is untrusted input):
 //   - cycles: a Form that is already executing is not re-entered;
 //   - nesting: at most maxXObjectDepth levels;
-//   - total work: at most maxFormInvocationsPerPage invocations per page,
-//     after which te.limitErr is set and processing of the page stops.
+//   - total work: at most maxFormInvocationsPerPage invocations and
+//     maxFormOperatorsPerPage operators run in Forms per page, after which
+//     te.limitErr is set and processing of the page stops.
 //
 // Reference: PDF 1.7 specification, Section 8.8.1 (Form XObjects).
 //
@@ -1057,21 +1040,54 @@ func (te *TextExtractor) processOperators(operators []*Operator) {
 		if te.limitErr != nil || ctx.Err() != nil {
 			return
 		}
+		if te.xobjectDepth > 0 {
+			te.formOperatorsRun++
+			if limit := limitOrDefault(te.formOperatorLimit, maxFormOperatorsPerPage); te.formOperatorsRun > limit {
+				te.limitErr = fmt.Errorf("%w: more than %d operators run in Form XObjects",
+					ErrResourceLimitExceeded, limit)
+				return
+			}
+		}
 		te.processOperator(op)
 	}
 }
 
+// limitOrDefault returns limit, or def when limit is zero.
+func limitOrDefault(limit, def int) int {
+	if limit == 0 {
+		return def
+	}
+	return limit
+}
+
 // formContent returns the parsed content of a Form XObject, decoding and
 // parsing it only on first use within the page. A Form that cannot be decoded
-// or parsed yields nil (and is not retried).
+// or parsed yields nil (and is not retried), except that a processing limit hit
+// while decoding or parsing it is kept in limitErr, so the page fails instead
+// of silently losing the Form's content. A decode limit can be
+// ErrStreamDecodeLimit or a resource limit from resolving the stream's /Filter
+// or /DecodeParms (for example the object stream decode depth).
 func (te *TextExtractor) formContent(form *parser.Stream) []*Operator {
 	if operators, cached := te.formOperators[form]; cached {
 		return operators
 	}
 	var operators []*Operator
-	if data, err := te.decodeStream(form); err == nil && len(data) > 0 {
-		if parsed, err := NewContentParser(data).ParseOperators(); err == nil {
+	data, err := te.decodeStream(form)
+	if err != nil {
+		if te.limitErr == nil && (errors.Is(err, parser.ErrStreamDecodeLimit) || errors.Is(err, ErrResourceLimitExceeded)) {
+			if errors.Is(err, ErrResourceLimitExceeded) {
+				te.limitErr = fmt.Errorf("Form XObject content: %w", err)
+			} else {
+				te.limitErr = fmt.Errorf("%w: Form XObject content: %w", ErrResourceLimitExceeded, err)
+			}
+		}
+	} else if len(data) > 0 {
+		parsed, err := NewContentParser(data).ParseOperators()
+		switch {
+		case err == nil:
 			operators = parsed
+		case errors.Is(err, ErrResourceLimitExceeded) && te.limitErr == nil:
+			te.limitErr = err
 		}
 	}
 	te.formOperators[form] = operators

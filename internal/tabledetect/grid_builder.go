@@ -2,12 +2,46 @@
 package tabledetect
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/coregx/gxpdf/internal/extractor"
 )
+
+// Bounds on lattice detection. Ruling lines come from untrusted content: n
+// horizontal and n vertical lines may cross n*n times, and a grid has a cell
+// for every row and column pair.
+const (
+	// maxGridIntersections bounds the points where the ruling lines of a page
+	// cross. Across the reference corpus (898 files, 4,666 pages) a page has
+	// at most 1,687.
+	maxGridIntersections = 100_000
+
+	// maxGridCells bounds the rows times columns of a grid or a table. Across
+	// the reference corpus a table has at most 5,612 cells.
+	maxGridCells = 250_000
+
+	// maxGridSearchSteps bounds the comparisons made to find the
+	// intersections, and separately the cells, of a page's ruling lines.
+	// Lines that overlap in one coordinate without crossing, or cross without
+	// closing cells, cost comparisons without adding intersections or cells.
+	maxGridSearchSteps = 50_000_000
+)
+
+// gridCellsError reports a grid of rows x columns cells past maxGridCells.
+func gridCellsError(rows, columns int) error {
+	return fmt.Errorf("%w: a table grid of %d x %d cells exceeds %d cells",
+		extractor.ErrResourceLimitExceeded, rows, columns, maxGridCells)
+}
+
+// tooManyGridCells reports whether rows x columns exceeds maxGridCells,
+// without overflowing.
+func tooManyGridCells(rows, columns int) bool {
+	return rows > 0 && columns > maxGridCells/rows
+}
 
 // Cell represents a single cell in a table grid.
 //
@@ -178,6 +212,9 @@ func (gb *DefaultGridBuilder) BuildGrid(lines []*RulingLine) (*Grid, error) {
 
 	// Create grid
 	grid := NewGrid(rows, columns)
+	if tooManyGridCells(grid.RowCount(), grid.ColumnCount()) {
+		return nil, gridCellsError(grid.RowCount(), grid.ColumnCount())
+	}
 
 	// Create cells
 	grid.Cells = gb.createCells(grid.Rows, grid.Columns)
@@ -438,35 +475,84 @@ type intersectionKey struct {
 //
 // Both inequalities are checked with ±tolerance to handle floating-point jitter.
 //
+// Several crossings that round to one (X, Y) key yield one intersection: the
+// crossing of the first H-line in hLines with the first V-line in vLines
+// among them. Intersections are returned in the order of their H-line, then
+// their V-line.
+//
+// Each V-line is compared only with the H-lines in its Y span, found in the
+// H-lines sorted by Y. More than maxGridIntersections intersections, or more
+// than maxGridSearchSteps comparisons, fail with ErrResourceLimitExceeded:
+// n H-lines and n V-lines may cross n*n times.
+//
 // The function is a package-level helper (not a method) so it can be used
 // independently of DefaultGridBuilder — for example, in unit tests.
-func FindIntersections(hLines, vLines []*RulingLine, tolerance float64) []Intersection {
+func FindIntersections(hLines, vLines []*RulingLine, tolerance float64) ([]Intersection, error) {
 	if tolerance <= 0 {
 		tolerance = 2.0
 	}
-
 	invTol := 1.0 / tolerance
-	seen := make(map[intersectionKey]bool)
-	var result []Intersection
 
-	for _, h := range hLines {
-		if !h.IsHorizontal {
+	// H-lines by Y. A NaN Y has no place in the order and passes the Y test
+	// below, so those H-lines are compared with every V-line.
+	type hEntry struct {
+		index int
+		y     float64
+	}
+	var byY []hEntry
+	var nanY []int
+	for i, h := range hLines {
+		switch {
+		case !h.IsHorizontal:
+		case math.IsNaN(h.Start.Y):
+			nanY = append(nanY, i)
+		default:
+			byY = append(byY, hEntry{index: i, y: h.Start.Y})
+		}
+	}
+	slices.SortFunc(byY, func(a, b hEntry) int { return cmp.Compare(a.y, b.y) })
+	ys := make([]float64, len(byY))
+	for i, e := range byY {
+		ys[i] = e.y
+	}
+
+	type crossing struct{ h, v int }
+	first := make(map[intersectionKey]crossing)
+	steps := 0
+	var candidates []int
+	for vi, v := range vLines {
+		if v.IsHorizontal {
 			continue
 		}
-		hY := h.Start.Y
-		hMinX := math.Min(h.Start.X, h.End.X)
-		hMaxX := math.Max(h.Start.X, h.End.X)
+		vX := v.Start.X
+		vMinY := math.Min(v.Start.Y, v.End.Y)
+		vMaxY := math.Max(v.Start.Y, v.End.Y)
 
-		for _, v := range vLines {
-			if v.IsHorizontal {
-				continue
+		// The H-lines that can pass the Y test below.
+		candidates = candidates[:0]
+		low, high := vMinY-tolerance, vMaxY+tolerance
+		if math.IsNaN(low) || math.IsNaN(high) {
+			for _, e := range byY {
+				candidates = append(candidates, e.index)
 			}
-			vX := v.Start.X
-			vMinY := math.Min(v.Start.Y, v.End.Y)
-			vMaxY := math.Max(v.Start.Y, v.End.Y)
+		} else {
+			lo := sort.SearchFloat64s(ys, low)
+			hi := sort.Search(len(ys), func(i int) bool { return ys[i] > high })
+			for _, e := range byY[lo:max(lo, hi)] {
+				candidates = append(candidates, e.index)
+			}
+		}
+		candidates = append(candidates, nanY...)
 
+		for _, hi := range candidates {
+			if steps++; steps > maxGridSearchSteps {
+				return nil, fmt.Errorf("%w: finding ruling line intersections takes more than %d comparisons",
+					extractor.ErrResourceLimitExceeded, maxGridSearchSteps)
+			}
+			h := hLines[hi]
+			hY := h.Start.Y
 			// H-line must span the V-line's X position.
-			if vX < hMinX-tolerance || vX > hMaxX+tolerance {
+			if vX < math.Min(h.Start.X, h.End.X)-tolerance || vX > math.Max(h.Start.X, h.End.X)+tolerance {
 				continue
 			}
 			// V-line must span the H-line's Y position.
@@ -474,47 +560,37 @@ func FindIntersections(hLines, vLines []*RulingLine, tolerance float64) []Inters
 				continue
 			}
 
-			xi := int(math.Round(vX * invTol))
-			yi := int(math.Round(hY * invTol))
-			key := intersectionKey{xi, yi}
-			if seen[key] {
+			key := intersectionKey{int(math.Round(vX * invTol)), int(math.Round(hY * invTol))}
+			if c, ok := first[key]; ok {
+				if hi < c.h || (hi == c.h && vi < c.v) {
+					first[key] = crossing{hi, vi}
+				}
 				continue
 			}
-			seen[key] = true
-			result = append(result, Intersection{X: vX, Y: hY, HLine: h, VLine: v})
+			if len(first) == maxGridIntersections {
+				return nil, fmt.Errorf("%w: ruling lines cross at more than %d points",
+					extractor.ErrResourceLimitExceeded, maxGridIntersections)
+			}
+			first[key] = crossing{hi, vi}
 		}
 	}
 
-	return result
-}
-
-// intersectionPointKey is used to look up intersections by discretised (X, Y).
-type intersectionPointKey = intersectionKey
-
-// buildIntersectionMap builds a map from discretised (X, Y) → Intersection
-// for O(1) corner-existence checks in BuildGridFromIntersections.
-func buildIntersectionMap(intersections []Intersection, tolerance float64) map[intersectionPointKey]*Intersection {
-	invTol := 1.0 / tolerance
-	m := make(map[intersectionPointKey]*Intersection, len(intersections))
-	for i := range intersections {
-		ip := &intersections[i]
-		key := intersectionPointKey{
-			xi: int(math.Round(ip.X * invTol)),
-			yi: int(math.Round(ip.Y * invTol)),
-		}
-		m[key] = ip
+	if len(first) == 0 {
+		return nil, nil
 	}
-	return m
-}
-
-// lookupIntersection returns the Intersection at (x, y) ±tolerance, or nil.
-func lookupIntersection(m map[intersectionPointKey]*Intersection, x, y, tolerance float64) *Intersection {
-	invTol := 1.0 / tolerance
-	key := intersectionPointKey{
-		xi: int(math.Round(x * invTol)),
-		yi: int(math.Round(y * invTol)),
+	crossings := make([]crossing, 0, len(first))
+	for _, c := range first {
+		crossings = append(crossings, c)
 	}
-	return m[key]
+	slices.SortFunc(crossings, func(a, b crossing) int {
+		return cmp.Or(cmp.Compare(a.h, b.h), cmp.Compare(a.v, b.v))
+	})
+	result := make([]Intersection, len(crossings))
+	for i, c := range crossings {
+		h, v := hLines[c.h], vLines[c.v]
+		result[i] = Intersection{X: v.Start.X, Y: h.Start.Y, HLine: h, VLine: v}
+	}
+	return result, nil
 }
 
 // BuildGridFromIntersections builds a Grid using the tabula-java
@@ -554,7 +630,10 @@ func (gb *DefaultGridBuilder) BuildGridFromIntersections(
 	}
 
 	// Step 1: find all intersection points.
-	intersections := FindIntersections(horizontal, vertical, gb.tolerance)
+	intersections, err := FindIntersections(horizontal, vertical, gb.tolerance)
+	if err != nil {
+		return nil, err
+	}
 	if len(intersections) < 4 {
 		return nil, fmt.Errorf("insufficient intersections for grid: need at least 4 (got %d)", len(intersections))
 	}
@@ -569,64 +648,81 @@ func (gb *DefaultGridBuilder) BuildGridFromIntersections(
 		return intersections[i].X < intersections[j].X // ascending X
 	})
 
-	// Step 3: build intersection map for O(1) corner lookups.
-	imap := buildIntersectionMap(intersections, gb.tolerance)
+	// Step 3: index the intersections of each line and the pairs of lines that
+	// cross.
+	//
+	// Every intersection has its own (X, Y) key, its X is its V-line's and its
+	// Y its H-line's. So the intersections of one V-line differ in Y, those of
+	// one H-line differ in X, and the bottom-right corner of a candidate cell
+	// exists exactly when the bottom H-line and the right V-line cross. The
+	// corner candidates of a point are read from its own lines, nearest first,
+	// in the order the search over every intersection sorted them into.
+	byV := make(map[*RulingLine]*lineIntersections)
+	byH := make(map[*RulingLine]*lineIntersections)
+	type linePair struct{ h, v *RulingLine }
+	crosses := make(map[linePair]bool, len(intersections))
+	for i := range intersections {
+		p := &intersections[i]
+		if byV[p.VLine] == nil {
+			byV[p.VLine] = &lineIntersections{}
+		}
+		byV[p.VLine].add(p, p.Y)
+		if byH[p.HLine] == nil {
+			byH[p.HLine] = &lineIntersections{}
+		}
+		byH[p.HLine].add(p, p.X)
+		crosses[linePair{p.HLine, p.VLine}] = true
+	}
+	for _, line := range byV {
+		line.sort()
+	}
+	for _, line := range byH {
+		line.sort()
+	}
 
 	// Step 4: find cells using the tabula-java corner-verification algorithm.
+	// Lines that cross many others without closing cells make a point try
+	// many corner pairs, so the pairs are counted.
 	var cells []*Cell
-
+	steps := 0
 	for i := range intersections {
 		topLeft := &intersections[i]
 
-		// Collect xPoints: same X as topLeft, below topLeft (smaller Y in PDF coords),
-		// sharing the same V-line.
+		// xPoints: same X as topLeft, below topLeft (smaller Y in PDF coords),
+		// sharing the same V-line, nearest first. Every point of the V-line
+		// has topLeft's X, so the X test of the search over every
+		// intersection holds for all of them or none: none when X is
+		// infinite or NaN, or the tolerance negative or NaN.
 		var xPoints []*Intersection
-		for j := range intersections {
-			p := &intersections[j]
-			if math.Abs(p.X-topLeft.X) <= gb.tolerance &&
-				p.Y < topLeft.Y-gb.tolerance &&
-				p.VLine == topLeft.VLine {
-				xPoints = append(xPoints, p)
-			}
+		if math.Abs(topLeft.X-topLeft.X) <= gb.tolerance {
+			xPoints = byV[topLeft.VLine].below(topLeft.Y - gb.tolerance)
 		}
-
-		// Collect yPoints: same Y as topLeft, to the right of topLeft,
-		// sharing the same H-line.
+		// yPoints: same Y as topLeft, to the right of topLeft, sharing the
+		// same H-line, nearest first. Every point of the H-line has topLeft's
+		// Y; the Y test works as the X test above.
 		var yPoints []*Intersection
-		for j := range intersections {
-			p := &intersections[j]
-			if math.Abs(p.Y-topLeft.Y) <= gb.tolerance &&
-				p.X > topLeft.X+gb.tolerance &&
-				p.HLine == topLeft.HLine {
-				yPoints = append(yPoints, p)
-			}
+		if math.Abs(topLeft.Y-topLeft.Y) <= gb.tolerance {
+			yPoints = byH[topLeft.HLine].above(topLeft.X + gb.tolerance)
 		}
 
-		// Sort xPoints ascending by Y (closest first = smallest valid cell).
-		sort.Slice(xPoints, func(a, b int) bool {
-			return xPoints[a].Y > xPoints[b].Y // descending Y → closest to topLeft first
-		})
-		// Sort yPoints ascending by X (closest first).
-		sort.Slice(yPoints, func(a, b int) bool {
-			return yPoints[a].X < yPoints[b].X
-		})
-
+		if len(yPoints) == 0 {
+			continue
+		}
 	outer:
-		for _, xPoint := range xPoints {
+		for k := len(xPoints) - 1; k >= 0; k-- {
 			// xPoint is a candidate bottom-left (same V-line as topLeft, below).
+			xPoint := xPoints[k]
 			for _, yPoint := range yPoints {
 				// yPoint is a candidate top-right (same H-line as topLeft, right of it).
-
-				// The bottom-right corner must exist at (yPoint.X, xPoint.Y).
-				btmRight := lookupIntersection(imap, yPoint.X, xPoint.Y, gb.tolerance)
-				if btmRight == nil {
-					continue
+				if steps++; steps > maxGridSearchSteps {
+					return nil, fmt.Errorf("%w: finding table cells takes more than %d comparisons",
+						extractor.ErrResourceLimitExceeded, maxGridSearchSteps)
 				}
 
-				// bottom-right must share:
-				//   H-line with xPoint (= the horizontal line at the bottom of the cell)
-				//   V-line with yPoint (= the vertical line on the right edge)
-				if btmRight.HLine != xPoint.HLine || btmRight.VLine != yPoint.VLine {
+				// The bottom-right corner must exist at (yPoint.X, xPoint.Y),
+				// where xPoint's H-line (the bottom edge) crosses yPoint's
+				// V-line (the right edge).
+				if !crosses[linePair{xPoint.HLine, yPoint.VLine}] {
 					continue
 				}
 
@@ -697,6 +793,9 @@ func (gb *DefaultGridBuilder) buildGridFromRawCells(cells []*Cell) (*Grid, error
 
 	rowCount := grid.RowCount()
 	colCount := grid.ColumnCount()
+	if tooManyGridCells(rowCount, colCount) {
+		return nil, gridCellsError(rowCount, colCount)
+	}
 
 	// Build the 2D cell array. Not all (row, col) positions are guaranteed to
 	// have cells (non-uniform grids), so initialize with nils and fill only
@@ -708,22 +807,10 @@ func (gb *DefaultGridBuilder) buildGridFromRawCells(cells []*Cell) (*Grid, error
 
 	for _, cell := range cells {
 		// Find row index: which gap [rows[r], rows[r+1]] does this cell's Y occupy?
-		rowIdx := -1
-		for r := 0; r < rowCount; r++ {
-			if math.Abs(cell.Bounds.Y-rows[r]) <= gb.tolerance {
-				rowIdx = r
-				break
-			}
-		}
+		rowIdx := firstWithin(rows[:rowCount], cell.Bounds.Y, gb.tolerance)
 
 		// Find column index: which gap [columns[c], columns[c+1]] does this cell's X occupy?
-		colIdx := -1
-		for c := 0; c < colCount; c++ {
-			if math.Abs(cell.Bounds.X-columns[c]) <= gb.tolerance {
-				colIdx = c
-				break
-			}
-		}
+		colIdx := firstWithin(columns[:colCount], cell.Bounds.X, gb.tolerance)
 
 		if rowIdx < 0 || rowIdx >= rowCount || colIdx < 0 || colIdx >= colCount {
 			continue
@@ -736,4 +823,74 @@ func (gb *DefaultGridBuilder) buildGridFromRawCells(cells []*Cell) (*Grid, error
 
 	grid.Cells = gridCells
 	return grid, nil
+}
+
+// firstWithin returns the index of the first value within tolerance of v, or
+// -1. values is sorted as sort.Float64s sorts, NaN first.
+//
+// It reads only the values near v: no value below v-2*tolerance or above
+// v+2*tolerance is within tolerance of it, so the scan starts at the first
+// value not below the one bound and stops past the other.
+func firstWithin(values []float64, v, tolerance float64) int {
+	if math.IsNaN(v) {
+		return -1 // no difference with NaN is within tolerance
+	}
+	for i := sort.SearchFloat64s(values, v-2*tolerance); i < len(values); i++ {
+		if math.Abs(v-values[i]) <= tolerance {
+			return i
+		}
+		if values[i] > v+2*tolerance {
+			break
+		}
+	}
+	return -1
+}
+
+// lineIntersections are the intersections on one ruling line, ordered by
+// their coordinate along it (Y on a vertical line, X on a horizontal one) as
+// cmp.Compare orders them, NaN first. The coordinates differ from each other,
+// NaN included: intersections that round to one key were merged.
+type lineIntersections struct {
+	points []*Intersection
+	at     []float64
+	nan    int // the points whose coordinate is NaN, at the front
+}
+
+func (l *lineIntersections) add(p *Intersection, at float64) {
+	l.points = append(l.points, p)
+	l.at = append(l.at, at)
+}
+
+func (l *lineIntersections) sort() {
+	order := make([]int, len(l.points))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return cmp.Compare(l.at[a], l.at[b]) })
+	points := make([]*Intersection, len(order))
+	at := make([]float64, len(order))
+	for i, j := range order {
+		points[i], at[i] = l.points[j], l.at[j]
+		if math.IsNaN(at[i]) {
+			l.nan++
+		}
+	}
+	l.points, l.at = points, at
+}
+
+// below returns the points whose coordinate is below limit, in ascending
+// order.
+func (l *lineIntersections) below(limit float64) []*Intersection {
+	if math.IsNaN(limit) {
+		return nil
+	}
+	end := sort.Search(len(l.at), func(i int) bool { return l.at[i] >= limit })
+	return l.points[l.nan:max(l.nan, end)]
+}
+
+// above returns the points whose coordinate is above limit, in ascending
+// order.
+func (l *lineIntersections) above(limit float64) []*Intersection {
+	start := sort.Search(len(l.at), func(i int) bool { return l.at[i] > limit })
+	return l.points[start:]
 }
