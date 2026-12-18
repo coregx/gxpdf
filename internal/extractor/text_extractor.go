@@ -1064,7 +1064,9 @@ func limitOrDefault(limit, def int) int {
 // parsing it only on first use within the page. A Form that cannot be decoded
 // or parsed yields nil (and is not retried), except that a processing limit hit
 // while decoding or parsing it is kept in limitErr, so the page fails instead
-// of silently losing the Form's content.
+// of silently losing the Form's content. A decode limit can be
+// ErrStreamDecodeLimit or a resource limit from resolving the stream's /Filter
+// or /DecodeParms (for example the object stream decode depth).
 func (te *TextExtractor) formContent(form *parser.Stream) []*Operator {
 	if operators, cached := te.formOperators[form]; cached {
 		return operators
@@ -1072,8 +1074,12 @@ func (te *TextExtractor) formContent(form *parser.Stream) []*Operator {
 	var operators []*Operator
 	data, err := te.decodeStream(form)
 	if err != nil {
-		if errors.Is(err, parser.ErrStreamDecodeLimit) && te.limitErr == nil {
-			te.limitErr = fmt.Errorf("%w: Form XObject content: %w", ErrResourceLimitExceeded, err)
+		if te.limitErr == nil && (errors.Is(err, parser.ErrStreamDecodeLimit) || errors.Is(err, ErrResourceLimitExceeded)) {
+			if errors.Is(err, ErrResourceLimitExceeded) {
+				te.limitErr = fmt.Errorf("Form XObject content: %w", err)
+			} else {
+				te.limitErr = fmt.Errorf("%w: Form XObject content: %w", ErrResourceLimitExceeded, err)
+			}
 		}
 	} else if len(data) > 0 {
 		parsed, err := NewContentParser(data).ParseOperators()
