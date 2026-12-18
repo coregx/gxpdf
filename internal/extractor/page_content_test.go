@@ -58,14 +58,44 @@ func TestPageContentWithLimit(t *testing.T) {
 			want:     "BT ET ",
 		},
 		{
-			name:     "parts fill the limit exactly",
+			// The separators are part of the page buffer: 5+1+5+1 = 12.
+			name:     "parts fill the limit exactly with separators",
+			limit:    12,
 			contents: array(plain("aaaaa"), plain("bbbbb")),
 			want:     "aaaaa bbbbb ",
 		},
 		{
+			name:     "parts cross the limit once the separators are counted",
+			contents: array(plain("aaaaa"), plain("bbbbb")),
+			wantErr:  []error{ErrResourceLimitExceeded},
+		},
+		{
 			name:     "empty part after the limit is filled",
+			limit:    13,
 			contents: array(plain("aaaaa"), plain("bbbbb"), plain("")),
 			want:     "aaaaa bbbbb  ",
+		},
+		{
+			name: "empty streams within the limit",
+			contents: array(func() []*parser.Stream {
+				parts := make([]*parser.Stream, 10)
+				for i := range parts {
+					parts[i] = plain("")
+				}
+				return parts
+			}()...),
+			want: strings.Repeat(" ", 10),
+		},
+		{
+			name: "empty streams repeated past the limit",
+			contents: array(func() []*parser.Stream {
+				parts := make([]*parser.Stream, 1000)
+				for i := range parts {
+					parts[i] = plain("")
+				}
+				return parts
+			}()...),
+			wantErr: []error{ErrResourceLimitExceeded},
 		},
 		{
 			// Seven bytes of budget left; the part is eleven bytes encoded but
@@ -79,6 +109,18 @@ func TestPageContentWithLimit(t *testing.T) {
 			name:     "one byte over the limit",
 			contents: array(plain("aaaaa"), plain("bbbbbb")),
 			wantErr:  []error{ErrResourceLimitExceeded},
+		},
+		{
+			name:     "single stream past the limit",
+			contents: plain("0123456789X"),
+			wantErr:  []error{ErrResourceLimitExceeded, parser.ErrStreamDecodeLimit},
+		},
+		{
+			// The decoder's own limit is the page limit here: the encoded
+			// part is larger than everything the page may hold.
+			name:     "encoded part larger than the page limit",
+			contents: array(plain(strings.Repeat("a", 11))),
+			wantErr:  []error{ErrResourceLimitExceeded, parser.ErrStreamDecodeLimit},
 		},
 		{
 			name: "same stream repeated past the limit",

@@ -2,6 +2,7 @@ package gxpdf
 
 import (
 	"bytes"
+	"compress/zlib"
 	"errors"
 	"fmt"
 	"image"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coregx/gxpdf/internal/parser"
 	"github.com/coregx/gxpdf/internal/testutil"
 )
 
@@ -137,6 +139,28 @@ func TestHostileDocuments(t *testing.T) {
 			},
 		},
 		{
+			// A Form whose decoded content crosses one stream's decode limit
+			// must fail the page with the public resource sentinel instead of
+			// being dropped from the extraction silently.
+			name: "Form XObject content past the decode limit",
+			objects: []string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>",
+				testutil.Stream("", "/X Do"),
+				testutil.Stream("/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Filter /FlateDecode", flatePastDecodeLimit(t)),
+			},
+			check: func(t *testing.T, doc *Document) {
+				_, err := doc.ExtractTextFromPage(1)
+				if !errors.Is(err, ErrResourceLimitExceeded) {
+					t.Errorf("ExtractTextFromPage error = %v, want ErrResourceLimitExceeded", err)
+				}
+				if !errors.Is(err, parser.ErrStreamDecodeLimit) {
+					t.Errorf("ExtractTextFromPage error = %v, want the stream decode limit", err)
+				}
+			},
+		},
+		{
 			name: "deeply nested content stream operand",
 			objects: []string{
 				"<< /Type /Catalog /Pages 2 0 R >>",
@@ -245,8 +269,9 @@ func TestHostileDocuments(t *testing.T) {
 		},
 		{
 			// 1,001 horizontal and 1,001 vertical lines cross a million times
-			// in 87 KB. Comparing every intersection with every other one ran
-			// for hours; table detection now stops at the intersection limit.
+			// in 87 KB. Comparing every intersection with every other one was
+			// still running after two minutes; table detection now stops at
+			// the intersection limit.
 			name:    "ruling lines that cross a million times",
 			objects: ruledGridPage(1000),
 			check: func(t *testing.T, doc *Document) {
@@ -336,6 +361,33 @@ func TestHostileDocuments(t *testing.T) {
 			}
 		})
 	}
+}
+
+// flatePastDecodeLimit returns a Flate-compressed payload that decodes to one
+// byte past the default stream decode limit.
+func flatePastDecodeLimit(t *testing.T) string {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := zlib.NewWriterLevel(&buf, zlib.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 1<<20)
+	limit := parser.DefaultStreamDecodeOptions().MaxDecodedBytes + 1
+	for written := int64(0); written < limit; {
+		n := int64(len(chunk))
+		if limit-written < n {
+			n = limit - written
+		}
+		if _, err := w.Write(chunk[:n]); err != nil {
+			t.Fatal(err)
+		}
+		written += n
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
 }
 
 // jpegWithHeaderSize encodes a 16 x 16 JPEG and rewrites the size in its frame
