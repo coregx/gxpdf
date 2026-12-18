@@ -68,7 +68,6 @@ This project follows a professional Code of Conduct. By participating, you agree
 
 ### Prerequisites
 
-- **Go 1.26+** (required)
 - **Git**
 - **golangci-lint** (recommended)
 

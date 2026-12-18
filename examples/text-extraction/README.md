@@ -136,7 +136,6 @@ go run main.go report.pdf
 
 ## Requirements
 
-- Go 1.25+
 - PDF file (unencrypted)
 
 ## Limitations (Phase 2.5)
