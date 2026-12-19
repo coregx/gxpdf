@@ -173,7 +173,8 @@ func (l *Lexer) skipComment() {
 func (l *Lexer) readString(line, column int) (Token, error) {
 	_, _ = l.readByte() // consume '('
 
-	var buf bytes.Buffer
+	var local [tokenScratchSize]byte
+	buf := bytes.NewBuffer(local[:0])
 	depth := 1 // Track parenthesis nesting
 
 	for depth > 0 {
@@ -253,7 +254,8 @@ func (l *Lexer) readString(line, column int) (Token, error) {
 // readHexString reads a hexadecimal string: <48656C6C6F>.
 // Whitespace inside is ignored. Odd number of digits is padded with 0 on right.
 func (l *Lexer) readHexString(line, column int) (Token, error) {
-	var buf bytes.Buffer
+	var local [tokenScratchSize]byte
+	buf := bytes.NewBuffer(local[:0])
 
 	for {
 		ch, err := l.peek()
@@ -306,7 +308,8 @@ func (l *Lexer) readHexString(line, column int) (Token, error) {
 func (l *Lexer) readName(line, column int) (Token, error) {
 	_, _ = l.readByte() // consume '/'
 
-	var buf bytes.Buffer
+	var local [tokenScratchSize]byte
+	buf := bytes.NewBuffer(local[:0])
 
 	for {
 		ch, err := l.peek()
@@ -341,7 +344,7 @@ func (l *Lexer) readName(line, column int) (Token, error) {
 	return NewToken(TokenName, buf.String(), line, column), nil
 }
 
-// Match the initial allocation of bytes.Buffer for common numbers and operators.
+// Match the initial allocation of bytes.Buffer for short tokens.
 // Longer tokens grow normally and String copies the result out of the scratch space.
 const tokenScratchSize = 64
 

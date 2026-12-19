@@ -906,13 +906,14 @@ func TestLexerTokenBufferGrowth(t *testing.T) {
 			NewToken(TokenInteger, "123", 3, 0),
 			NewToken(TokenBoolean, "true", 3, 4),
 			NewToken(TokenNull, "null", 3, 9),
-			NewToken(TokenKeyword, "cm", 3, 14),
 		} {
 			got, nextErr := lexer.NextToken()
 			require.NoError(t, nextErr)
 			require.Equal(t, want, got)
 		}
 
+		keyword, err := lexer.NextToken()
+		require.NoError(t, err)
 		bad, err := lexer.NextToken()
 		msg := fmt.Sprintf("unknown token %q", word)
 		require.EqualError(t, err, msg+" at 4:0")
@@ -922,6 +923,7 @@ func TestLexerTokenBufferGrowth(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, NewToken(TokenArrayEnd, "]", 4, size), end)
 		require.Equal(t, NewToken(TokenReal, number, 2, 1), first)
+		require.Equal(t, NewToken(TokenKeyword, "cm", 3, 14), keyword)
 	}
 }
 
@@ -952,5 +954,94 @@ func TestLexerSignWithoutDigits(t *testing.T) {
 		end, err := lexer.NextToken()
 		require.NoError(t, err)
 		require.Equal(t, NewToken(TokenArrayEnd, "]", 2, 2), end)
+	}
+}
+
+func TestLexerStringBufferGrowth(t *testing.T) {
+	for _, n := range []int{0, 1, 31, 32, 33, 63, 64, 65, 4097} {
+		word := strings.Repeat("A", n)
+		hex := strings.Repeat("4", n)
+		wantHex := strings.Repeat("D", n/2)
+		if n%2 != 0 {
+			wantHex += "@"
+		}
+		lex := NewLexer(strings.NewReader("(" + word + ")<" + hex + ">/" + word + " (a(b)\\)c)<41 42>/X#20Y]"))
+		literal, err := lex.NextToken()
+		require.NoError(t, err)
+		encoded, err := lex.NextToken()
+		require.NoError(t, err)
+		name, err := lex.NextToken()
+		require.NoError(t, err)
+		for _, want := range []string{"a(b))c", "AB", "X Y", "]"} {
+			tok, err := lex.NextToken()
+			require.NoError(t, err)
+			require.Equal(t, want, tok.Value)
+		}
+		require.Equal(t, NewToken(TokenString, word, 1, 0), literal)
+		require.Equal(t, NewToken(TokenHexString, wantHex, 1, n+2), encoded)
+		require.Equal(t, NewToken(TokenName, word, 1, 2*n+4), name)
+	}
+}
+
+func TestLexerStringBufferErrors(t *testing.T) {
+	for _, n := range []int{0, 64, 65, 4097} {
+		word := strings.Repeat("A", n)
+		for input, msg := range map[string]string{
+			"(" + word:         "unterminated string",
+			"(" + word + "\\":  "incomplete escape sequence",
+			"<" + word:         "unterminated hex string",
+			"/" + word + "#g":  "invalid # escape in name",
+			"/" + word + "#z1": "invalid # escape in name",
+		} {
+			lex := NewLexer(strings.NewReader("\n " + input))
+			tok, err := lex.NextToken()
+			require.Equal(t, ErrorToken(msg, 2, 1), tok)
+			require.EqualError(t, err, msg+" at 2:1")
+		}
+		lex := NewLexer(strings.NewReader("\n <" + word + "G>"))
+		tok, err := lex.NextToken()
+		require.Equal(t, ErrorToken("invalid hex digit 'G'", 2, 1), tok)
+		require.EqualError(t, err, "invalid hex digit 'G' in hex string at 2:1")
+	}
+}
+
+func BenchmarkLexerStringTokens(b *testing.B) {
+	for _, tc := range []struct{ name, token string }{
+		{"Literal", "(a(b)\\)c)"},
+		{"Name", "/X#20Y"},
+		{"Hex", "<41 42>"},
+		{"OddHex", "<414>"},
+		{"EmptyHex", "<>"},
+		{"LongHex", "<" + strings.Repeat("41", 512) + ">"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			input := strings.Repeat(tc.token+" ", 100)
+			b.ReportAllocs()
+			for b.Loop() {
+				lex := NewLexer(strings.NewReader(input))
+				for {
+					token, err := lex.NextToken()
+					if err != nil {
+						b.Fatal(err)
+					}
+					if token.Type == TokenEOF {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestLexerStringBufferEscapes(t *testing.T) {
+	for _, n := range []int{63, 64, 65} {
+		prefix := strings.Repeat("a", n)
+		lex := NewLexer(strings.NewReader("(" + prefix + "\\051b)/" + prefix + "#29b"))
+		for _, kind := range []TokenType{TokenString, TokenName} {
+			tok, err := lex.NextToken()
+			require.NoError(t, err)
+			require.Equal(t, kind, tok.Type)
+			require.Equal(t, prefix+")b", tok.Value)
+		}
 	}
 }
