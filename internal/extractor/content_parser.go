@@ -82,6 +82,12 @@ func NewContentParser(content []byte) *ContentParser {
 // Content streams are sequences of objects followed by operators (keywords).
 // Example: "100 200 Td" means: push 100, push 200, execute Td operator.
 func (cp *ContentParser) ParseOperators() ([]*Operator, error) {
+	return cp.parseOperators(nil)
+}
+
+// Keep a small prefix on the regular path. With a text queue, later
+// instructions go into batches. A nil queue collects all operators for replay.
+func (cp *ContentParser) parseOperators(q *textQueue) ([]*Operator, error) {
 	var operators []*Operator
 	var operandStack []parser.PdfObject
 
@@ -99,6 +105,10 @@ func (cp *ContentParser) ParseOperators() ([]*Operator, error) {
 
 		// Check if token is an operator (keyword)
 		if token.Type == parser.TokenKeyword {
+			if q != nil && len(operators) >= textQueueThreshold {
+				q.finish(token.Value)
+				continue
+			}
 			// Create operator with current operand stack
 			op := NewOperator(token.Value, operandStack)
 			operators = append(operators, op)
@@ -110,6 +120,11 @@ func (cp *ContentParser) ParseOperators() ([]*Operator, error) {
 			obj, err := cp.tokenToObject(token)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse operand: %w", err)
+			}
+			if q != nil && len(operators) >= textQueueThreshold {
+				b := q.current()
+				b.args = append(b.args, obj)
+				continue
 			}
 			operandStack = append(operandStack, obj)
 		}
