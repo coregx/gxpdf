@@ -9,6 +9,26 @@ import (
 	"testing"
 )
 
+// Original pairwise geometry calculation for the differential test.
+func mergedTextRun(a, b *TextElement) *TextElement {
+	minX := math.Min(a.Left(), b.Left())
+	minY := math.Min(a.Bottom(), b.Bottom())
+	maxX := math.Max(a.Right(), b.Right())
+	maxY := math.Max(a.Top(), b.Top())
+	merged := &TextElement{
+		X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY,
+		FontName: a.FontName, FontSize: a.FontSize,
+		preciseWidth: a.preciseWidth && b.preciseWidth,
+	}
+	if a.flow != nil && b.flow != nil {
+		flow := *a.flow
+		flow.endX, flow.endY = b.flow.endX, b.flow.endY
+		flow.lineHeight = math.Max(a.flow.lineHeight, b.flow.lineHeight)
+		merged.flow = &flow
+	}
+	return merged
+}
+
 // pairwiseMergedRuns is mergeAdjacentElements as it was before runs joined
 // their text once: every merge built a new run with the text so far plus the
 // next element's.
@@ -33,7 +53,7 @@ func pairwiseMergedRuns(elements []*TextElement) []*TextElement {
 
 // randomTextElements returns elements as the extractor produces them, before
 // they are merged: runs of glyphs moved, raised, spaced, and switched between
-// a font with exact widths and one without, under a random page transform.
+// fonts under a random page transform, with precision varying within a font.
 // Every fourth sequence is legacy elements without flow geometry instead.
 func randomTextElements(rng *rand.Rand) []*TextElement {
 	texts := []string{"A", "B", "AB", " ", "A "}
@@ -69,6 +89,10 @@ func randomTextElements(rng *rand.Rand) []*TextElement {
 		default:
 			extractor.addTextBytes([]byte(texts[rng.IntN(len(texts))]))
 		}
+	}
+	// A font can have exact widths for some glyphs and estimates for others.
+	for _, e := range extractor.elements {
+		e.preciseWidth = rng.IntN(2) == 0
 	}
 	return extractor.elements
 }
@@ -145,5 +169,57 @@ func TestMergeAdjacentElements_RunsAfterABoundary(t *testing.T) {
 	want := []string{"ABC", "D", "EF", "G"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("runs = %q, want %q", got, want)
+	}
+}
+
+// Two runs share the same input pointers. Extending either must not change
+// the other run or the original glyph geometry.
+func TestMergeAdjacentElements_SharedGlyphs(t *testing.T) {
+	glyphs := func() []*TextElement {
+		var elements []*TextElement
+		for i, text := range []string{"Å", "\u00a0", "金"} {
+			x := float64(i * 8)
+			e := NewTextElement(text, x, 100, 8, 12, "/F1", 12)
+			e.flow = &textFlowGeometry{originX: x, originY: 100, endX: x + 8, endY: 100, directionX: 1, emAdvance: 12, lineHeight: 12 + float64(i)}
+			elements = append(elements, e)
+		}
+		return elements
+	}
+	in := glyphs()
+	boundary := NewTextElement("!", 100, 200, 8, 12, "/F2", 12)
+	inputs := []*TextElement{in[0], in[1], in[2], boundary, in[0], in[1], in[2]}
+	got := mergeAdjacentElements(inputs)
+	if len(got) != 3 || got[0].Text != "Å\u00a0金" || got[1] != boundary || !reflect.DeepEqual(got[0], got[2]) {
+		t.Fatalf("unexpected merged elements: %v", got)
+	}
+	if got[0].Width != 24 || got[0].flow == nil || got[0].flow.endX != 24 || got[0].flow.lineHeight != 14 {
+		t.Fatal("merged geometry did not include the final glyph")
+	}
+	got[0].flow.endX = 0
+	got[0].Width = 0
+	if got[2].flow.endX != 24 || got[2].Width != 24 || !reflect.DeepEqual(in, glyphs()) {
+		t.Fatal("merged geometry aliases another run or an input glyph")
+	}
+	// A legacy glyph removes baseline metadata only from the new run.
+	in[2].flow = nil
+	mixed := mergeAdjacentElements(in)
+	if len(mixed) != 1 || mixed[0].flow != nil || in[0].flow == nil {
+		t.Fatal("incorrect mixed legacy and transformed geometry")
+	}
+}
+
+func BenchmarkMergeAdjacentGlyphs(b *testing.B) {
+	elements := make([]*TextElement, 1000)
+	for i := range elements {
+		x := float64(i * 8)
+		e := NewTextElement("A", x, 100, 8, 12, "/F1", 12)
+		e.flow = &textFlowGeometry{originX: x, endX: x + 8, directionX: 1, emAdvance: 12, lineHeight: 12}
+		elements[i] = e
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := mergeAdjacentElements(elements); len(got) != 1 || len(got[0].Text) != len(elements) {
+			b.Fatal("incomplete merge")
+		}
 	}
 }

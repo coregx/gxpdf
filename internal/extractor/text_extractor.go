@@ -332,9 +332,17 @@ func mergeAdjacentElements(elements []*TextElement) []*TextElement {
 		if canMerge(current, next) {
 			if len(texts) == 0 {
 				texts = append(texts, current.Text)
+				// Copy once on the first merge. Later glyphs extend the same run
+				// without changing any input element or its baseline.
+				run := *current
+				if run.flow != nil {
+					flow := *run.flow
+					run.flow = &flow
+				}
+				current = &run
 			}
 			texts = append(texts, next.Text)
-			current = mergedTextRun(current, next)
+			extendTextRun(current, next)
 		} else {
 			// Word boundary — commit the current run and start a new one.
 			commit()
@@ -406,26 +414,21 @@ func canMerge(a, b *TextElement) bool {
 	return gap <= threshold
 }
 
-// mergedTextRun returns the run of a followed by b without its text, which
-// mergeAdjacentElements sets when the run ends. canMerge reads only the
-// geometry and the font of a run.
-func mergedTextRun(a, b *TextElement) *TextElement {
+// extendTextRun updates only the private run and its private baseline.
+// Compute both far edges before moving the origin.
+func extendTextRun(a, b *TextElement) {
 	minX := math.Min(a.Left(), b.Left())
 	minY := math.Min(a.Bottom(), b.Bottom())
 	maxX := math.Max(a.Right(), b.Right())
 	maxY := math.Max(a.Top(), b.Top())
-	merged := &TextElement{
-		X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY,
-		FontName: a.FontName, FontSize: a.FontSize,
-		preciseWidth: a.preciseWidth && b.preciseWidth,
-	}
+	a.X, a.Y, a.Width, a.Height = minX, minY, maxX-minX, maxY-minY
+	a.preciseWidth = a.preciseWidth && b.preciseWidth
 	if a.flow != nil && b.flow != nil {
-		flow := *a.flow
-		flow.endX, flow.endY = b.flow.endX, b.flow.endY
-		flow.lineHeight = math.Max(a.flow.lineHeight, b.flow.lineHeight)
-		merged.flow = &flow
+		a.flow.endX, a.flow.endY = b.flow.endX, b.flow.endY
+		a.flow.lineHeight = math.Max(a.flow.lineHeight, b.flow.lineHeight)
+	} else {
+		a.flow = nil
 	}
-	return merged
 }
 
 // affineTextRelation compares two runs in transformed baseline space. The
