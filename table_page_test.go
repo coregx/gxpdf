@@ -1,6 +1,8 @@
 package gxpdf
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/coregx/gxpdf/internal/testutil"
@@ -50,6 +52,51 @@ func TestTablePageOrderAndErrors(t *testing.T) {
 				require.NotEmpty(t, rows[0])
 				require.Equal(t, want[i], rows[0][0])
 			}
+		})
+	}
+}
+
+type tableCancelContext struct {
+	context.Context
+	cancel   context.CancelFunc
+	cancelAt int64
+	checks   atomic.Int64
+}
+
+func (c *tableCancelContext) Err() error {
+	if c.checks.Add(1) == c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestTableGraphicsError(t *testing.T) {
+	data := testutil.BuildTransformedTextLatticePDF()
+	for _, api := range []string{"Document", "Page"} {
+		t.Run(api, func(t *testing.T) {
+			run := func(method ExtractionMethod, cancelAt int64) (int64, []*Table, error) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				probe := &tableCancelContext{Context: ctx, cancel: cancel, cancelAt: cancelAt}
+				doc, err := OpenFromBytesWithContext(probe, data)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, doc.Close()) }()
+				extract := doc.ExtractTablesWithOptions
+				if api == "Page" {
+					extract = doc.Page(0).ExtractTablesWithOptions
+				}
+				tables, err := extract(DefaultExtractionOptions().WithMethod(method).WithPages(0))
+				return probe.checks.Load(), tables, err
+			}
+
+			// Stream performs the same text pass. Cancel at the first additional
+			// check in the graphics pass, independent of the parser's check count.
+			checks, _, err := run(MethodStream, 0)
+			require.NoError(t, err)
+			_, tables, err := run(MethodLattice, checks+1)
+			require.ErrorIs(t, err, context.Canceled)
+			require.EqualError(t, err, "gxpdf: failed to extract graphics from page 0: context canceled")
+			require.Nil(t, tables)
 		})
 	}
 }
