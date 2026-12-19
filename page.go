@@ -117,9 +117,12 @@ func (p *Page) ExtractTablesWithOptions(opts *ExtractionOptions) ([]*Table, erro
 	}
 
 	textExtractor := extractor.NewTextExtractorWithContext(p.doc.reader, p.doc.ctx)
-	textElements, err := textExtractor.ExtractFromPage(p.index)
+	textElements, graphicsElements, err, graphicsErr := textExtractor.ExtractForTables(p.index, opts.Method != MethodStream)
 	if err != nil {
 		return nil, err
+	}
+	if graphicsErr != nil {
+		return nil, fmt.Errorf("gxpdf: failed to extract graphics from page %d: %w", p.index, graphicsErr)
 	}
 
 	tableDetector := tabledetect.NewDefaultTableDetector()
@@ -128,20 +131,10 @@ func (p *Page) ExtractTablesWithOptions(opts *ExtractionOptions) ([]*Table, erro
 
 	switch opts.Method {
 	case MethodLattice:
-		graphicsParser := extractor.NewGraphicsParserWithContext(p.doc.reader, p.doc.ctx)
-		graphicsElements, gErr := graphicsParser.ParseFromPage(p.index)
-		if gErr != nil {
-			return nil, fmt.Errorf("gxpdf: failed to extract graphics from page %d: %w", p.index, gErr)
-		}
 		detectedTables, err = tableDetector.DetectTablesLattice(textElements, graphicsElements)
 	case MethodStream:
 		detectedTables, err = tableDetector.DetectTablesStream(textElements)
 	default:
-		graphicsParser := extractor.NewGraphicsParserWithContext(p.doc.reader, p.doc.ctx)
-		graphicsElements, gErr := graphicsParser.ParseFromPage(p.index)
-		if gErr != nil {
-			return nil, fmt.Errorf("gxpdf: failed to extract graphics from page %d: %w", p.index, gErr)
-		}
 		detectedTables, err = tableDetector.DetectTables(textElements, graphicsElements)
 	}
 

@@ -198,7 +198,14 @@ func (gp *GraphicsParser) ParseFromPage(pageNum int) ([]*GraphicsElement, error)
 		return nil, fmt.Errorf("failed to parse content stream: %w", err)
 	}
 
-	// Process operators to extract graphics
+	return gp.parseOperators(operators)
+}
+
+// parseOperators reads the operands without modifying them.
+func (gp *GraphicsParser) parseOperators(operators []*Operator) ([]*GraphicsElement, error) {
+	if err := gp.ctx.Err(); err != nil {
+		return nil, err
+	}
 	for _, op := range operators {
 		if err := gp.ctx.Err(); err != nil {
 			return nil, err
