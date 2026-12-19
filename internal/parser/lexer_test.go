@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -889,5 +890,67 @@ func TestLexerInlineImageEdgeCases(t *testing.T) {
 			}
 			assert.Equal(t, tt.want, keywords)
 		})
+	}
+}
+
+// Keep earlier tokens alive while the next token reuses the same call stack.
+func TestLexerTokenBufferGrowth(t *testing.T) {
+	for _, size := range []int{31, 32, 33, 63, 64, 65, 4097} {
+		number := "-." + strings.Repeat("7", size-2)
+		word := strings.Repeat("z", size)
+		lexer := NewLexer(strings.NewReader("\n " + number + "\n123 true null cm\n" + word + "]"))
+
+		first, err := lexer.NextToken()
+		require.NoError(t, err)
+		for _, want := range []Token{
+			NewToken(TokenInteger, "123", 3, 0),
+			NewToken(TokenBoolean, "true", 3, 4),
+			NewToken(TokenNull, "null", 3, 9),
+			NewToken(TokenKeyword, "cm", 3, 14),
+		} {
+			got, nextErr := lexer.NextToken()
+			require.NoError(t, nextErr)
+			require.Equal(t, want, got)
+		}
+
+		bad, err := lexer.NextToken()
+		msg := fmt.Sprintf("unknown token %q", word)
+		require.EqualError(t, err, msg+" at 4:0")
+		require.Equal(t, ErrorToken(msg, 4, 0), bad)
+
+		end, err := lexer.NextToken()
+		require.NoError(t, err)
+		require.Equal(t, NewToken(TokenArrayEnd, "]", 4, size), end)
+		require.Equal(t, NewToken(TokenReal, number, 2, 1), first)
+	}
+}
+
+func BenchmarkLexerContentTokens(b *testing.B) {
+	input := strings.Repeat("BT 1 0 0 1 72.125 684.5 Tm ET q .8 0 0 .8 0.5 34 cm Q\n", 100)
+	b.SetBytes(int64(len(input)))
+	b.ReportAllocs()
+	for b.Loop() {
+		lexer := NewLexer(strings.NewReader(input))
+		for {
+			token, err := lexer.NextToken()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if token.Type == TokenEOF {
+				break
+			}
+		}
+	}
+}
+
+func TestLexerSignWithoutDigits(t *testing.T) {
+	for _, sign := range []string{"+", "-"} {
+		lexer := NewLexer(strings.NewReader("\n " + sign + "]"))
+		token, err := lexer.NextToken()
+		require.EqualError(t, err, "invalid number at 2:1")
+		require.Equal(t, ErrorToken("invalid number", 2, 1), token)
+		end, err := lexer.NextToken()
+		require.NoError(t, err)
+		require.Equal(t, NewToken(TokenArrayEnd, "]", 2, 2), end)
 	}
 }
