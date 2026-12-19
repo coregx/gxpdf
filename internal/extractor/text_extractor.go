@@ -214,6 +214,34 @@ func NewTextExtractorWithContext(reader *parser.Reader, ctx context.Context) *Te
 //
 // Returns a slice of TextElements with position information, or error if extraction fails.
 func (te *TextExtractor) ExtractFromPage(pageNum int) ([]*TextElement, error) {
+	return te.extractFromPage(pageNum, nil)
+}
+
+// ExtractForTables runs the text pass first and optionally replays its root
+// operators for graphics. Separate errors preserve the callers' stage labels.
+func (te *TextExtractor) ExtractForTables(pageNum int, includeGraphics bool) (text []*TextElement, graphics []*GraphicsElement, textErr, graphicsErr error) {
+	if !includeGraphics {
+		text, textErr = te.ExtractFromPage(pageNum)
+		return text, nil, textErr, nil
+	}
+
+	// Both passes read the same page stream with the same decode limits. Keep
+	// its operators local to this call. Both passes must treat operands as
+	// read-only. Nested Forms belong to the text pass.
+	var operators []*Operator
+	text, textErr = te.extractFromPage(pageNum, &operators)
+	if textErr != nil {
+		return nil, nil, textErr, nil
+	}
+	gp := NewGraphicsParserWithContext(te.reader, te.ctx)
+	graphics, graphicsErr = gp.parseOperators(operators)
+	if graphicsErr != nil {
+		return nil, nil, nil, graphicsErr
+	}
+	return text, graphics, nil, nil
+}
+
+func (te *TextExtractor) extractFromPage(pageNum int, root *[]*Operator) ([]*TextElement, error) {
 	if err := contextOrBackground(te.ctx).Err(); err != nil {
 		return nil, err
 	}
@@ -279,6 +307,9 @@ func (te *TextExtractor) ExtractFromPage(pageNum int) ([]*TextElement, error) {
 	// "DOMICILIO". mergeAdjacentElements collapses runs of same-line,
 	// positionally-adjacent elements into single word-level TextElements.
 	te.elements = mergeAdjacentElements(te.elements)
+	if root != nil {
+		*root = operators
+	}
 
 	return te.elements, nil
 }
