@@ -53,7 +53,7 @@ func pairwiseMergedRuns(elements []*TextElement) []*TextElement {
 
 // randomTextElements returns elements as the extractor produces them, before
 // they are merged: runs of glyphs moved, raised, spaced, and switched between
-// a font with exact widths and one without, under a random page transform.
+// fonts under a random page transform, with precision varying within a font.
 // Every fourth sequence is legacy elements without flow geometry instead.
 func randomTextElements(rng *rand.Rand) []*TextElement {
 	texts := []string{"A", "B", "AB", " ", "A "}
@@ -89,6 +89,10 @@ func randomTextElements(rng *rand.Rand) []*TextElement {
 		default:
 			extractor.addTextBytes([]byte(texts[rng.IntN(len(texts))]))
 		}
+	}
+	// A font can have exact widths for some glyphs and estimates for others.
+	for _, e := range extractor.elements {
+		e.preciseWidth = rng.IntN(2) == 0
 	}
 	return extractor.elements
 }
