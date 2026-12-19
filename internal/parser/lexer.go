@@ -341,13 +341,18 @@ func (l *Lexer) readName(line, column int) (Token, error) {
 	return NewToken(TokenName, buf.String(), line, column), nil
 }
 
+// Match the initial allocation of bytes.Buffer for common numbers and operators.
+// Longer tokens grow normally and String copies the result out of the scratch space.
+const tokenScratchSize = 64
+
 // readNumber reads an integer or real number.
 // Integers: 123, -456, +789
 // Reals: 3.14, -2.5, .5, 123.
 //
 //nolint:cyclop // Number parsing requires checking multiple conditions.
 func (l *Lexer) readNumber(line, column int) (Token, error) {
-	var buf bytes.Buffer
+	var local [tokenScratchSize]byte
+	buf := bytes.NewBuffer(local[:0])
 
 	// Read optional sign
 	ch, _ := l.peek()
@@ -400,7 +405,8 @@ done:
 // Booleans: true, false.
 // Null: null.
 func (l *Lexer) readKeywordOrBoolean(line, column int) (Token, error) {
-	var buf bytes.Buffer
+	var local [tokenScratchSize]byte
+	buf := bytes.NewBuffer(local[:0])
 
 	for {
 		ch, err := l.peek()
