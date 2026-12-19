@@ -201,7 +201,8 @@ func (gp *GraphicsParser) ParseFromPage(pageNum int) ([]*GraphicsElement, error)
 	return gp.parseOperators(operators)
 }
 
-// parseOperators reads the operands without modifying them.
+// parseOperators reads the operands without modifying them. It accumulates
+// graphics state, so callers must supply a fresh or reset parser.
 func (gp *GraphicsParser) parseOperators(operators []*Operator) ([]*GraphicsElement, error) {
 	if err := gp.ctx.Err(); err != nil {
 		return nil, err

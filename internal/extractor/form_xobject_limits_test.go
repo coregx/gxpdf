@@ -14,7 +14,7 @@ import (
 // formPage builds a one-page PDF whose page content is pageContent and whose
 // resources (shared by the page and every Form) define /F1 and the given Forms.
 // forms maps a resource name (e.g. "X1") to its content stream.
-func formPage(t *testing.T, pageContent string, forms map[string]string, order []string) *parser.Reader {
+func formPage(t testing.TB, pageContent string, forms map[string]string, order []string) *parser.Reader {
 	t.Helper()
 	// Objects: 1 catalog, 2 pages, 3 page, 4 font, 5 page content, 6.. forms.
 	var xobjects strings.Builder
