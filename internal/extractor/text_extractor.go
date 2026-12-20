@@ -283,13 +283,22 @@ func (te *TextExtractor) extractFromPage(pageNum int, root *[]*Operator) ([]*Tex
 
 	// Parse content stream operators
 	contentParser := NewContentParser(contentData)
-	operators, err := contentParser.ParseOperators()
+	var queue textQueue
+	var operators []*Operator
+	if root == nil {
+		operators, err = contentParser.parseOperators(&queue)
+	} else {
+		operators, err = contentParser.ParseOperators()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse content stream: %w", err)
 	}
 
 	// Process operators to extract text
 	te.processOperators(operators)
+	if queue.first != nil && te.limitErr == nil {
+		te.processQueue(queue.first)
+	}
 	if te.limitErr != nil {
 		// Callers add the (1-based) page number to the message.
 		return nil, te.limitErr
