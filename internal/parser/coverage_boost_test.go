@@ -149,11 +149,14 @@ func TestClone_Dictionary(t *testing.T) {
 	assert.NotSame(t, dict, clonedDict)
 }
 
-func TestClone_Unknown_ReturnsNil(t *testing.T) {
-	// A *Stream is not handled by Clone → returns nil.
+func TestClone_Stream(t *testing.T) {
 	stream := NewStream(NewDictionary(), []byte("data"))
 	result := Clone(stream)
-	assert.Nil(t, result)
+	require.NotNil(t, result)
+	cloned, ok := result.(*Stream)
+	require.True(t, ok, "cloned stream should be *Stream")
+	assert.NotSame(t, stream, cloned)
+	assert.Equal(t, string(stream.Content()), string(cloned.Content()))
 }
 
 // ============================================================================

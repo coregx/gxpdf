@@ -126,6 +126,7 @@ fmt.Println(infos[0].SignedBy, infos[0].Valid) // "CN=Test" true
 - **Text Extraction** - Full text with positions and Unicode support
 - **Image Extraction** - Extract embedded images
 - **Document Structure Reading** - Page geometry (`/MediaBox`, `/CropBox`, `/Rotate` with inheritance), annotations and links with resolved destinations, outline bookmarks, and structural validation
+- **Incremental Annotation Updates** - Append text annotations to existing PDFs preserving the original bytes as an exact prefix
 - **Export Formats** - CSV, JSON, Excel
 
 ## Installation
@@ -425,6 +426,31 @@ for _, it := range items {
 if err := doc.Validate(); err != nil {
     log.Printf("structure problem: %v", err)
 }
+```
+
+### Adding Text Annotations Incrementally (NEW)
+
+```go
+data, _ := os.ReadFile("document.pdf")
+
+updated, err := gxpdf.AddTextAnnotationIncremental(data, 1, gxpdf.Annotation{
+    Subtype:  gxpdf.AnnotationSubtypeText,
+    Rect:     gxpdf.Rect{X1: 72, Y1: 700, X2: 92, Y2: 720},
+    Contents: "Please check this paragraph",
+    Title:    "Reviewer",
+    Name:     "note-1",
+    Icon:     "Comment",
+    Modified: "D:20261221120000Z",
+    Color:    []float64{1, 1, 0},
+})
+if err != nil {
+    log.Fatal(err)
+}
+// updated preserves the original bytes as an exact prefix.
+os.WriteFile("updated.pdf", updated, 0o644)
+
+// Streaming form: parses and validates the whole source before writing dst.
+err = gxpdf.AddTextAnnotationIncrementalTo(dst, src, 1, annot)
 ```
 
 ### Extracting Embedded Fonts (NEW)

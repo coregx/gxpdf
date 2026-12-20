@@ -118,16 +118,20 @@ func Clone(obj PdfObject) PdfObject {
 	case *Real:
 		return NewReal(o.Value())
 	case *String:
-		return NewString(o.Value())
+		return o.Clone()
 	case *Name:
 		return NewName(o.Value())
 	case *Array:
 		return o.Clone()
 	case *Dictionary:
 		return o.Clone()
+	case *Stream:
+		return o.Clone()
+	case *IndirectReference:
+		return o.Clone()
 	default:
-		// For unknown types, return nil
-		return nil
+		// Unknown or nil objects are returned as-is rather than dropped.
+		return obj
 	}
 }
 
