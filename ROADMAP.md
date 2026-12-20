@@ -128,9 +128,20 @@ Page sizes, custom dimensions, landscape orientation, and text rotation:
 #### ExtGState Object Creation Fix (#46, #47)
 - Shape and text opacity now produce valid PDF output
 
-## Current Development
+## Recent Releases
 
-### Unreleased (on feat/merged-cell-detection)
+### v0.10.0
+
+**Released**: December 2026
+
+- **Document structure reading API** — page geometry, annotations and links with resolved destinations, outline, structural validation
+- **Incremental text annotation updates** — append text annotations while preserving the original bytes as an exact prefix
+- **OpenReader and opt-in cross-reference repair** — open from a caller-owned `io.ReadSeeker`; relocate a broken `startxref`/xref section when requested
+- **Performance** — faster content-stream number parsing, lexer buffers, glyph merging, single-pass table parsing and batched page operators (#128, #132–#136, by @kari-pikkarainen)
+
+### v0.9.0
+
+**Released**: July 2026
 
 - **Merged cell detection for Lattice tables** (#79) — Grid Gap Analysis algorithm detects cells spanning multiple rows/columns via absent interior ruling lines. New `CellAt()` public API returns `*CellInfo` with `RowSpan`/`ColSpan` metadata.
 
@@ -210,7 +221,7 @@ Community-driven release — all three extraction features requested by @joa23:
 
 ### Planned
 
-#### v0.9.0 - "Scientific & Generation"
+#### Unscheduled: Scientific & Generation
 
 - **Scientific Paper Text Extraction** — two-column layout detection, reading order (ADR-001)
 - **Scientific Metadata Extraction** — title, authors, abstract, DOI via font heuristics (ADR-002)
@@ -283,12 +294,12 @@ Community-driven release — all three extraction features requested by @joa23:
 | Document Structure Reading (geometry, annotations, outline, validation) | Done | v0.10.0 |
 | Incremental Text Annotation Updates | Done | v0.10.0 |
 | Merged Cell Detection (Lattice) | Done | v0.9.0 |
-| Scientific Paper Text Extraction | Planned | v0.9.0 |
+| Scientific Paper Text Extraction | Planned | Unscheduled |
 | HTML to PDF | Planned | v1.0.0 |
-| PDF/A Compliance | Planned | v0.9.0 |
+| PDF/A Compliance | Planned | Unscheduled |
 | PDF Render to Image | Planned | v1.0.0 |
 | SVG Import | Planned | v1.0.0 |
-| Barcode / QR Code | Planned | v0.9.0 |
+| Barcode / QR Code | Planned | Unscheduled |
 
 ## Backlog
 
