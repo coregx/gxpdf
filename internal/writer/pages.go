@@ -439,7 +439,7 @@ func (w *PdfWriter) createPageWithAllContent(
 	// Add annotations if present (all types).
 	if page.AnnotationCount() > 0 {
 		// Create annotation objects for all annotation types.
-		annotObjs, annotRefs, err := w.WriteAllAnnotations(page)
+		annotObjs, annotRefs, err := w.WriteAllAnnotationsForPage(page, objNum)
 		if err == nil && len(annotRefs) > 0 {
 			// Write /Annots array.
 			pageDict.WriteString(" /Annots [")

@@ -1,6 +1,8 @@
 package creator
 
 import (
+	"time"
+
 	"github.com/coregx/gxpdf/internal/document"
 )
 
@@ -23,6 +25,13 @@ type TextAnnotation struct {
 	author   string  // Author name
 	color    Color   // Annotation color
 	open     bool    // Open by default?
+
+	rect     [4]float64 // Explicit icon rectangle [x1 y1 x2 y2], normalized
+	useRect  bool       // True when SetRect set an explicit rectangle
+	name     string     // Annotation name (/NM)
+	icon     string     // Icon name (/Name), e.g. "Comment"
+	modified time.Time  // Modification date (/M), zero omits
+	flags    int        // Annotation flags (/F), zero omits
 }
 
 // NewTextAnnotation creates a new text annotation (sticky note).
@@ -93,21 +102,72 @@ func (a *TextAnnotation) SetOpen(open bool) *TextAnnotation {
 	return a
 }
 
+// SetRect sets an explicit icon rectangle in PDF user-space coordinates.
+//
+// The rectangle is normalized so that the first x/y are the lower-left corner
+// and the second x/y the upper-right corner. It overrides the 20x20 point
+// icon placed at the constructor's (x, y).
+func (a *TextAnnotation) SetRect(rect [4]float64) *TextAnnotation {
+	x1, x2 := rect[0], rect[2]
+	if x1 > x2 {
+		x1, x2 = x2, x1
+	}
+	y1, y2 := rect[1], rect[3]
+	if y1 > y2 {
+		y1, y2 = y2, y1
+	}
+	a.rect = [4]float64{x1, y1, x2, y2}
+	a.useRect = true
+	return a
+}
+
+// SetName sets the annotation name (/NM), a unique identifier within the file.
+func (a *TextAnnotation) SetName(name string) *TextAnnotation {
+	a.name = name
+	return a
+}
+
+// SetIcon sets the icon name (/Name) displayed for the annotation, for example
+// "Comment" or "Note". Empty omits the icon entry (viewers default to Note).
+func (a *TextAnnotation) SetIcon(icon string) *TextAnnotation {
+	a.icon = icon
+	return a
+}
+
+// SetModified sets the modification date (/M). A zero time omits the entry.
+func (a *TextAnnotation) SetModified(t time.Time) *TextAnnotation {
+	a.modified = t
+	return a
+}
+
+// SetFlags sets the annotation flags (/F), for example 4 for Print.
+// Zero omits the entry.
+func (a *TextAnnotation) SetFlags(flags int) *TextAnnotation {
+	a.flags = flags
+	return a
+}
+
 // toDomain converts the Creator API annotation to a domain annotation.
 func (a *TextAnnotation) toDomain() *document.TextAnnotation {
-	// Icon size is typically 20x20 points.
-	const iconSize = 20.0
-
-	rect := [4]float64{
-		a.x,            // x1 (left)
-		a.y,            // y1 (bottom)
-		a.x + iconSize, // x2 (right)
-		a.y + iconSize, // y2 (top)
+	rect := a.rect
+	if !a.useRect {
+		// Icon size is typically 20x20 points.
+		const iconSize = 20.0
+		rect = [4]float64{
+			a.x,            // x1 (left)
+			a.y,            // y1 (bottom)
+			a.x + iconSize, // x2 (right)
+			a.y + iconSize, // y2 (top)
+		}
 	}
 
 	domainAnnot := document.NewTextAnnotation(rect, a.contents, a.author)
 	domainAnnot.SetColor([3]float64{a.color.R, a.color.G, a.color.B})
 	domainAnnot.SetOpen(a.open)
+	domainAnnot.Name = a.name
+	domainAnnot.Icon = a.icon
+	domainAnnot.Modified = a.modified
+	domainAnnot.Flags = a.flags
 
 	return domainAnnot
 }

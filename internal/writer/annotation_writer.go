@@ -19,6 +19,20 @@ import (
 func (w *PdfWriter) WriteAllAnnotations(
 	page *document.Page,
 ) ([]*IndirectObject, []int, error) {
+	return w.WriteAllAnnotationsForPage(page, 0)
+}
+
+// WriteAllAnnotationsForPage writes all annotations from a page. When
+// pageObjNum is non-zero, text annotations include /P pointing at the page.
+//
+// Returns:
+//   - annotObjs: Array of annotation indirect objects
+//   - annotRefs: Array of annotation object numbers (for /Annots array)
+//   - error: Any error that occurred
+func (w *PdfWriter) WriteAllAnnotationsForPage(
+	page *document.Page,
+	pageObjNum int,
+) ([]*IndirectObject, []int, error) {
 	var annotObjs []*IndirectObject
 	var annotRefs []int
 
@@ -36,7 +50,7 @@ func (w *PdfWriter) WriteAllAnnotations(
 	// Write text annotations.
 	textAnnots := page.TextAnnotations()
 	if len(textAnnots) > 0 {
-		objs, refs, err := w.writeTextAnnotations(textAnnots)
+		objs, refs, err := w.writeTextAnnotations(textAnnots, pageObjNum)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -117,6 +131,7 @@ func (w *PdfWriter) writeLinkAnnotations(
 // writeTextAnnotations writes text annotations.
 func (w *PdfWriter) writeTextAnnotations(
 	annotations []*document.TextAnnotation,
+	pageObjNum int,
 ) ([]*IndirectObject, []int, error) {
 	if len(annotations) == 0 {
 		return nil, nil, nil
@@ -129,7 +144,7 @@ func (w *PdfWriter) writeTextAnnotations(
 		objNum := w.allocateObjNum()
 		annotRefs = append(annotRefs, objNum)
 
-		annotObj := createTextAnnotationObject(objNum, annot)
+		annotObj := createTextAnnotationObject(objNum, annot, pageObjNum)
 		annotObjs = append(annotObjs, annotObj)
 	}
 
@@ -254,7 +269,9 @@ func createLinkAnnotationObject(objNum int, annot *document.LinkAnnotation) (*In
 //	  /C [1 1 0]
 //	  /Open false
 //	>>
-func createTextAnnotationObject(objNum int, annot *document.TextAnnotation) *IndirectObject {
+//
+// Optional entries /NM, /Name, /M, /F and /P are written when set.
+func createTextAnnotationObject(objNum int, annot *document.TextAnnotation, pageObjNum int) *IndirectObject {
 	var buf bytes.Buffer
 
 	buf.WriteString("<<")
@@ -277,6 +294,31 @@ func createTextAnnotationObject(objNum int, annot *document.TextAnnotation) *Ind
 		buf.WriteString(fmt.Sprintf(" /T %s", EncodeTextString(annot.Title)))
 	}
 
+	// Annotation name (/NM).
+	if annot.Name != "" {
+		buf.WriteString(fmt.Sprintf(" /NM %s", EncodeTextString(annot.Name)))
+	}
+
+	// Icon name (/Name).
+	if annot.Icon != "" {
+		buf.WriteString(fmt.Sprintf(" /Name %s", encodePDFName(annot.Icon)))
+	}
+
+	// Modification date (/M).
+	if !annot.Modified.IsZero() {
+		buf.WriteString(fmt.Sprintf(" /M %s", EncodeTextString(formatPDFDate(annot.Modified))))
+	}
+
+	// Annotation flags (/F).
+	if annot.Flags != 0 {
+		buf.WriteString(fmt.Sprintf(" /F %d", annot.Flags))
+	}
+
+	// Page reference (/P).
+	if pageObjNum > 0 {
+		buf.WriteString(fmt.Sprintf(" /P %d 0 R", pageObjNum))
+	}
+
 	// Color.
 	buf.WriteString(fmt.Sprintf(" /C [%.2f %.2f %.2f]",
 		annot.Color[0], annot.Color[1], annot.Color[2]))
@@ -291,6 +333,23 @@ func createTextAnnotationObject(objNum int, annot *document.TextAnnotation) *Ind
 	buf.WriteString(" >>")
 
 	return NewIndirectObject(objNum, 0, buf.Bytes())
+}
+
+// encodePDFName encodes a PDF name value with its leading slash
+// (ISO 32000-1 §7.3.5).
+func encodePDFName(name string) string {
+	name = strings.TrimPrefix(name, "/")
+	var buf strings.Builder
+	buf.WriteByte('/')
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c >= 0x7F || strings.IndexByte("()<>[]{}/%#", c) >= 0 {
+			fmt.Fprintf(&buf, "#%02X", c)
+		} else {
+			buf.WriteByte(c)
+		}
+	}
+	return buf.String()
 }
 
 // createMarkupAnnotationObject creates a markup annotation indirect object.

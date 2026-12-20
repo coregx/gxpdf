@@ -37,6 +37,9 @@ type Document struct {
 	structureOnce sync.Once
 	structure     *documentStructure
 	structureErr  error
+
+	// repaired records that the document was opened through opt-in xref repair.
+	repaired bool
 }
 
 // Close closes the document and releases resources.

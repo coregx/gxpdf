@@ -108,7 +108,7 @@ fmt.Println(infos[0].SignedBy, infos[0].Valid) // "CN=Test" true
 - **Fonts** - Standard 14 PDF fonts (WinAnsiEncoding: Latin-1, €, dashes, curly quotes) + TTF/OTF embedding with full Unicode support (Cyrillic, CJK, symbols)
 - **Document Structure** - Chapters, auto-generated Table of Contents
 - **Unicode Metadata** - Full Unicode support in PDF Info dictionary, annotations, form fields, and signatures (Cyrillic, CJK, Arabic, emoji)
-- **Annotations** - Sticky notes, highlights, underlines, stamps
+- **Annotations** - Sticky notes (custom rectangle, name `/NM`, icon, modification date, flags), highlights, underlines, stamps
 - **Interactive Forms** - Text fields, checkboxes, radio buttons, dropdowns
 - **Security** - RC4 (40/128-bit) and AES (128/256-bit) encryption
 - **Watermarks** - Text watermarks with rotation and opacity
@@ -372,6 +372,28 @@ defer doc.Close()
 
 // Works with encrypted PDFs too
 doc, _ = gxpdf.OpenFromBytesWithPassword(data, "secret")
+```
+
+### Opening from a Reader and Opt-In Repair (NEW)
+
+```go
+f, _ := os.Open("document.pdf")
+defer f.Close()
+
+// OpenReader reads from offset 0; Close does not close f.
+doc, err := gxpdf.OpenReader(f)
+if err != nil {
+    log.Fatal(err)
+}
+defer doc.Close()
+fmt.Println(doc.Path()) // "<reader>"
+
+// Opt-in bounded repair when startxref/xref is missing or invalid.
+repaired, err := gxpdf.OpenWithOptions("broken.pdf", gxpdf.OpenOptions{Repair: true})
+if err == nil {
+    defer repaired.Close()
+    fmt.Println("repaired:", repaired.Repaired())
+}
 ```
 
 ### Reading Document Structure (NEW)
