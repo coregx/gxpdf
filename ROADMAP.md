@@ -280,6 +280,7 @@ Community-driven release — all three extraction features requested by @joa23:
 | In-Memory PDF Opening | Done | v0.8.0 |
 | Embedded Font Extraction | Done | v0.8.0 |
 | Vector Graphics Extraction | Done | v0.8.0 |
+| Document Structure Reading (geometry, annotations, outline, validation) | Done | Unreleased |
 | Merged Cell Detection (Lattice) | Done | Unreleased |
 | Scientific Paper Text Extraction | Planned | v0.9.0 |
 | HTML to PDF | Planned | v1.0.0 |

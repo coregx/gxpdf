@@ -125,6 +125,7 @@ fmt.Println(infos[0].SignedBy, infos[0].Valid) // "CN=Test" true
   - Merged cell detection via Grid Gap Analysis (Lattice mode) — `CellAt()` returns `RowSpan`/`ColSpan` metadata
 - **Text Extraction** - Full text with positions and Unicode support
 - **Image Extraction** - Extract embedded images
+- **Document Structure Reading** - Page geometry (`/MediaBox`, `/CropBox`, `/Rotate` with inheritance), annotations and links with resolved destinations, outline bookmarks, and structural validation
 - **Export Formats** - CSV, JSON, Excel
 
 ## Installation
@@ -371,6 +372,37 @@ defer doc.Close()
 
 // Works with encrypted PDFs too
 doc, _ = gxpdf.OpenFromBytesWithPassword(data, "secret")
+```
+
+### Reading Document Structure (NEW)
+
+```go
+doc, _ := gxpdf.Open("review.pdf")
+defer doc.Close()
+
+// Page geometry in PDF user space (inherited MediaBox/CropBox, normalized Rotate)
+geom, _ := doc.PageGeometry(1)
+fmt.Printf("media=%.0fx%.0f crop=%.0fx%.0f rotate=%d\n",
+    geom.MediaBox.Width(), geom.MediaBox.Height(),
+    geom.CropBox.Width(), geom.CropBox.Height(), geom.Rotation)
+
+// Annotations: text notes and links (DestPage is 1-based, 0 when unresolved)
+annots, _ := doc.Annotations(1)
+for _, a := range annots {
+    fmt.Printf("%s rect=%+v contents=%q uri=%q dest=%d\n",
+        a.Subtype, a.Rect, a.Contents, a.URI, a.DestPage)
+}
+
+// Outline: depth-first order, Level 1 is top-level, Page 0 means no destination
+items, _ := doc.Outline()
+for _, it := range items {
+    fmt.Printf("%*s%s -> page %d\n", (it.Level-1)*2, "", it.Title, it.Page)
+}
+
+// Structural validation (tolerates content anomalies of real-world files)
+if err := doc.Validate(); err != nil {
+    log.Printf("structure problem: %v", err)
+}
 ```
 
 ### Extracting Embedded Fonts (NEW)

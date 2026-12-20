@@ -29,6 +29,34 @@ const maxPageTreeDepth = 256
 // single integer in the file.
 type pageIndex struct {
 	pages []*Dictionary
+	// objNums holds the indirect object number of each page (0 for a direct
+	// page dictionary). Parallel to pages; used to resolve destinations that
+	// name a page by reference.
+	objNums []int
+	// issues records every structural anomaly encountered while walking the
+	// page tree (skipped or duplicate nodes, depth limit, /Count mismatch).
+	// Tolerant readers log and continue; document validation reports them.
+	issues []PageTreeIssue
+}
+
+// PageTreeIssueKind classifies a structural page tree anomaly.
+type PageTreeIssueKind string
+
+// Page tree issue kinds.
+const (
+	PageTreeIssueCountMismatch   PageTreeIssueKind = "count-mismatch"
+	PageTreeIssueDuplicateNode   PageTreeIssueKind = "duplicate-node"
+	PageTreeIssueUnresolvableKid PageTreeIssueKind = "unresolvable-kid"
+	PageTreeIssueMissingKids     PageTreeIssueKind = "missing-kids"
+	PageTreeIssueDepthLimit      PageTreeIssueKind = "depth-limit"
+	PageTreeIssueUnexpectedType  PageTreeIssueKind = "unexpected-type"
+)
+
+// PageTreeIssue is one structural anomaly found while walking the page tree.
+type PageTreeIssue struct {
+	Kind      PageTreeIssueKind
+	ObjectNum int // object number of the offending node (0 for direct nodes)
+	Message   string
 }
 
 // pageTreeWalker carries the state of one page tree traversal.
@@ -41,7 +69,9 @@ type pageTreeWalker struct {
 	visitedRefs  map[int]struct{}
 	visitedDicts map[*Dictionary]struct{}
 
-	pages []*Dictionary
+	pages   []*Dictionary
+	objNums []int
+	issues  []PageTreeIssue
 }
 
 // pageTreeFrame is one /Pages node whose /Kids are being visited.
@@ -86,20 +116,50 @@ func (r *Reader) buildPageIndex() *pageIndex {
 		switch classifyPageTreeNode(node) {
 		case pageTreeLeaf:
 			w.pages = append(w.pages, node)
+			w.objNums = append(w.objNums, objNum)
 		case pageTreeIntermediate:
 			if depth >= maxPageTreeDepth {
-				w.warn("page tree too deep, subtree skipped", objNum, slog.Int("depth", depth))
+				w.warn(PageTreeIssueDepthLimit, "page tree too deep, subtree skipped", objNum, slog.Int("depth", depth))
 				continue
 			}
 			if kids := w.kidsOf(node, objNum); kids != nil {
 				stack = append(stack, pageTreeFrame{kids: kids, depth: depth + 1})
 			}
 		default:
-			w.warn("page tree node has unexpected /Type, skipped", objNum)
+			w.warn(PageTreeIssueUnexpectedType, "page tree node has unexpected /Type, skipped", objNum)
 		}
 	}
 
-	return &pageIndex{pages: w.pages}
+	return &pageIndex{pages: w.pages, objNums: w.objNums, issues: w.issues}
+}
+
+// PageTreeIssues returns the structural issues recorded while walking the
+// page tree (skipped/duplicate/depth-limited nodes, /Count mismatch).
+//
+// The page tree is walked once per Reader; later calls return the same issues.
+// It returns an error when the reader has no loaded page tree.
+func (r *Reader) PageTreeIssues() ([]PageTreeIssue, error) {
+	idx, err := r.pageIndexOrBuild()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PageTreeIssue, len(idx.issues))
+	copy(out, idx.issues)
+	return out, nil
+}
+
+// PageObjectNumber returns the indirect object number of the page at the
+// 0-based index. It returns 0 for a page stored directly in the page tree,
+// and an error when the index is out of range.
+func (r *Reader) PageObjectNumber(pageNum int) (int, error) {
+	idx, err := r.pageIndexOrBuild()
+	if err != nil {
+		return 0, err
+	}
+	if pageNum < 0 || pageNum >= len(idx.objNums) {
+		return 0, fmt.Errorf("page index %d out of range (0-%d)", pageNum, len(idx.objNums)-1)
+	}
+	return idx.objNums[pageNum], nil
 }
 
 // resolveKid resolves one /Kids entry and enforces node uniqueness.
@@ -110,7 +170,7 @@ func (w *pageTreeWalker) resolveKid(kidObj PdfObject) (*Dictionary, int, bool) {
 	if ref, ok := kidObj.(*IndirectReference); ok {
 		objNum = ref.Number
 		if _, seen := w.visitedRefs[objNum]; seen {
-			w.warn("page tree node referenced more than once (cycle or duplicate), skipped", objNum)
+			w.warn(PageTreeIssueDuplicateNode, "page tree node referenced more than once (cycle or duplicate), skipped", objNum)
 			return nil, objNum, false
 		}
 		w.visitedRefs[objNum] = struct{}{}
@@ -118,11 +178,11 @@ func (w *pageTreeWalker) resolveKid(kidObj PdfObject) (*Dictionary, int, bool) {
 
 	node, err := w.r.resolveDictionary(kidObj)
 	if err != nil {
-		w.warn("page tree kid could not be resolved, skipped", objNum, slog.String("error", err.Error()))
+		w.warn(PageTreeIssueUnresolvableKid, "page tree kid could not be resolved, skipped", objNum, slog.String("error", err.Error()))
 		return nil, objNum, false
 	}
 	if _, seen := w.visitedDicts[node]; seen {
-		w.warn("page tree node referenced more than once (cycle or duplicate), skipped", objNum)
+		w.warn(PageTreeIssueDuplicateNode, "page tree node referenced more than once (cycle or duplicate), skipped", objNum)
 		return nil, objNum, false
 	}
 	w.visitedDicts[node] = struct{}{}
@@ -133,18 +193,19 @@ func (w *pageTreeWalker) resolveKid(kidObj PdfObject) (*Dictionary, int, bool) {
 func (w *pageTreeWalker) kidsOf(node *Dictionary, objNum int) *Array {
 	kidsObj := node.Get("Kids")
 	if kidsObj == nil {
-		w.warn("pages node missing /Kids, skipped", objNum)
+		w.warn(PageTreeIssueMissingKids, "pages node missing /Kids, skipped", objNum)
 		return nil
 	}
 	kids, err := w.r.resolveArray(kidsObj)
 	if err != nil {
-		w.warn("pages node /Kids could not be resolved, skipped", objNum, slog.String("error", err.Error()))
+		w.warn(PageTreeIssueUnresolvableKid, "pages node /Kids could not be resolved, skipped", objNum, slog.String("error", err.Error()))
 		return nil
 	}
 	return kids
 }
 
-func (w *pageTreeWalker) warn(msg string, objNum int, attrs ...any) {
+func (w *pageTreeWalker) warn(kind PageTreeIssueKind, msg string, objNum int, attrs ...any) {
+	w.issues = append(w.issues, PageTreeIssue{Kind: kind, ObjectNum: objNum, Message: msg})
 	args := append([]any{slog.Int("object", objNum), slog.String("file", w.r.filename)}, attrs...)
 	logging.Logger().Warn(msg, args...)
 }
@@ -188,8 +249,24 @@ func (r *Reader) pageIndexOrBuild() (*pageIndex, error) {
 	}
 	r.pageIndexOnce.Do(func() {
 		r.pageIdx = r.buildPageIndex()
-		if declared := r.pages.GetInteger("Count"); declared != int64(len(r.pageIdx.pages)) {
-			logging.Logger().Warn("page tree /Count does not match the number of pages found",
+		declared := r.pages.GetInteger("Count")
+		if countObj := r.pages.Get("Count"); countObj != nil {
+			if ref, ok := countObj.(*IndirectReference); ok {
+				if resolved, err := r.GetObject(ref.Number); err == nil {
+					if integer, ok := resolved.(*Integer); ok {
+						declared = integer.Value()
+					}
+				}
+			}
+		}
+		if declared != int64(len(r.pageIdx.pages)) {
+			const msg = "page tree /Count does not match the number of pages found"
+			r.pageIdx.issues = append(r.pageIdx.issues, PageTreeIssue{
+				Kind:      PageTreeIssueCountMismatch,
+				ObjectNum: r.pagesRootRef,
+				Message:   msg,
+			})
+			logging.Logger().Warn(msg,
 				slog.Int64("declared", declared),
 				slog.Int("found", len(r.pageIdx.pages)),
 				slog.String("file", r.filename))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/coregx/gxpdf/internal/application/forms"
 	"github.com/coregx/gxpdf/internal/extractor"
@@ -31,6 +32,11 @@ type Document struct {
 	reader *parser.Reader
 	ctx    context.Context
 	path   string
+
+	// structureOnce builds the immutable page/destination index on first use.
+	structureOnce sync.Once
+	structure     *documentStructure
+	structureErr  error
 }
 
 // Close closes the document and releases resources.
