@@ -156,6 +156,38 @@ func TestRepairFileAndReaderOptions(t *testing.T) {
 	}
 }
 
+func TestRepairAdoptsNewestValidSection(t *testing.T) {
+	base := testutil.BuildPDF(incrementalFixtureObjects()...)
+	updated, err := AddTextAnnotationIncremental(base, 1, sampleAnnotation())
+	if err != nil {
+		t.Fatalf("incremental update: %v", err)
+	}
+	// Corrupt only the newest startxref number: the older startxref marker in
+	// the original revision stays valid and points to the older xref section.
+	idx := bytes.LastIndex(updated, []byte("startxref"))
+	broken := make([]byte, 0, idx+32)
+	broken = append(broken, updated[:idx]...)
+	broken = append(broken, "startxref\n999999999\n%%EOF\n"...)
+	if _, err := OpenFromBytes(broken); err == nil {
+		t.Fatal("strict open of corrupted newest startxref: want error")
+	}
+	doc, err := OpenFromBytesWithOptions(broken, OpenOptions{Repair: true})
+	if err != nil {
+		t.Fatalf("repair open: %v", err)
+	}
+	defer func() { _ = doc.Close() }()
+	if !doc.Repaired() {
+		t.Error("Repaired() = false, want true")
+	}
+	annots, err := doc.Annotations(1)
+	if err != nil {
+		t.Fatalf("Annotations: %v", err)
+	}
+	if len(annots) != 2 {
+		t.Fatalf("repair adopted an older xref section: got %d annotations, want 2", len(annots))
+	}
+}
+
 func TestRepairGarbageWithFakeStartXRef(t *testing.T) {
 	pdf := validPDFBytes(t, repairObjects()...)
 	broken := append(append([]byte(nil), pdf...), []byte("\n<html>garbage</html>\nstartxref\n999999\n%%EOF\n")...)
