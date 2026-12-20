@@ -17,9 +17,11 @@ type OpenOptions struct {
 	// Repair enables bounded cross-reference section relocation when the
 	// normal startxref/xref path fails. Opening is strict by default. Repair
 	// adopts the newest structurally valid classic xref table or xref stream
-	// found by scanning a bounded tail of the file and never reconstructs
-	// objects by scanning raw object headers. Use Document.Repaired to check
-	// whether repair was applied.
+	// found by scanning a bounded tail of the file. It never reconstructs
+	// objects or an xref section by scanning raw object headers: files
+	// truncated inside the xref table or with a destroyed xref keyword are not
+	// repaired by this option. Use Document.Repaired to check whether repair
+	// was applied.
 	Repair bool
 }
 
@@ -33,7 +35,8 @@ func (d *Document) Repaired() bool {
 // OpenWithOptions opens a PDF file with the given options.
 //
 // With OpenOptions{Repair: true}, a missing or invalid startxref or xref
-// section is recovered by bounded cross-reference relocation. The returned
+// section is recovered by bounded cross-reference relocation. Files that need
+// xref reconstruction from raw object headers remain unsupported. The returned
 // Document must be closed after use.
 func OpenWithOptions(path string, opts OpenOptions) (*Document, error) {
 	reader, err := parser.OpenPDFWithOptions(path, parser.OpenOptions{Repair: opts.Repair})
