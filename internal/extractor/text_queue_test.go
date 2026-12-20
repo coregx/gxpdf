@@ -106,3 +106,33 @@ func TestTextQueueBlockBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestTextQueueGrowthAfterPreviousOperators(t *testing.T) {
+	// Seven matrices fill 42 of 49 slots. The eighth color operand must
+	// grow the current block before the next operator starts a new one.
+	data := []byte(strings.Repeat("q ", textQueueThreshold) +
+		strings.Repeat("1 0 0 1 2 3 cm ", 7) + "4 5 6 7 8 9 10 11 scn Q")
+	want, err := NewContentParser(data).ParseOperators()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var q textQueue
+	if _, err := NewContentParser(data).parseOperators(&q); err != nil {
+		t.Fatal(err)
+	}
+	b := q.first
+	if b == nil || b.n != 8 || b.ops[6].end != 42 || b.ops[7].end != 50 || len(b.args) != 50 {
+		t.Fatal("expected the color operands to grow the first block from 42 to 50 operands")
+	}
+	start := 0
+	for i, op := range b.ops[:b.n] {
+		expected := want[textQueueThreshold+i]
+		if op.name != expected.Name || !reflect.DeepEqual(b.args[start:op.end], expected.Operands) {
+			t.Fatalf("operator %d changed during growth", i)
+		}
+		start = op.end
+	}
+	if b.next == nil || b.next != q.last || b.next.n != 1 || b.next.ops[0].name != "Q" || b.next.ops[0].end != 0 {
+		t.Fatal("expected Q to start a new block without operands")
+	}
+}
