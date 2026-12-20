@@ -25,11 +25,13 @@ import (
 // and height. annot.Icon defaults to "Comment" when empty. /NM, /T, /C, /M are
 // written when set; /Open and /F 4 are always written.
 //
-// Encrypted or repaired PDFs are rejected with an error wrapping
-// ErrUnsupportedFeature. The original bytes are preserved, but this function
-// does not verify DocMDP permissions or keep existing digital signatures
-// valid; updating a signed or certified document is the caller's
-// responsibility.
+// Encrypted PDFs (including password-protected PDFs and unsupported
+// encryption algorithms) are rejected with an error wrapping
+// ErrUnsupportedFeature. Structurally invalid PDFs and PDFs that require
+// cross-reference repair are rejected with an error wrapping ErrCorrupted.
+// The original bytes are preserved, but this function does not verify DocMDP
+// permissions or keep existing digital signatures valid; updating a signed or
+// certified document is the caller's responsibility.
 func AddTextAnnotationIncremental(pdf []byte, pageNum int, annot Annotation) ([]byte, error) {
 	spec, err := incrementalAnnotationInput(annot)
 	if err != nil {
@@ -58,8 +60,8 @@ func validateIncrementalSource(r *parser.Reader) error {
 // write error or a read error during the final copy occurs, dst may contain a
 // partial output; on any validation or parse error dst is not written to.
 //
-// The annotation and page requirements, encrypted-input rejection and
-// signature policy match AddTextAnnotationIncremental.
+// The annotation and page requirements, error classification and signature
+// policy match AddTextAnnotationIncremental.
 func AddTextAnnotationIncrementalTo(dst io.Writer, src io.ReadSeeker, pageNum int, annot Annotation) error {
 	if dst == nil {
 		return fmt.Errorf("gxpdf: nil destination writer")
@@ -107,17 +109,17 @@ func mapIncrementalError(err error) error {
 		return nil
 	}
 	if errors.Is(err, ErrPasswordRequired) || errors.Is(err, ErrWrongPassword) {
-		return fmt.Errorf("%w: encrypted PDF cannot be updated incrementally: %v", ErrUnsupportedFeature, err)
+		return fmt.Errorf("%w: encrypted PDF cannot be updated incrementally: %w", ErrUnsupportedFeature, err)
 	}
 	switch {
 	case errors.Is(err, incremental.ErrUnsupported):
-		return fmt.Errorf("%w: %v", ErrUnsupportedFeature, err)
+		return fmt.Errorf("%w: %w", ErrUnsupportedFeature, err)
 	case errors.Is(err, incremental.ErrPageOutOfRange):
 		return fmt.Errorf("%w: %v", ErrPageNotFound, err)
 	case errors.Is(err, incremental.ErrResourceLimit):
 		return fmt.Errorf("%w: %v", ErrResourceLimitExceeded, err)
 	case errors.Is(err, incremental.ErrCorrupted):
-		return fmt.Errorf("%w: %v", ErrCorrupted, err)
+		return fmt.Errorf("%w: %w", ErrCorrupted, err)
 	default:
 		return fmt.Errorf("gxpdf: incremental text annotation: %w", err)
 	}

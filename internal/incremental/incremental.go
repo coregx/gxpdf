@@ -9,6 +9,7 @@ import (
 	"io"
 
 	"github.com/coregx/gxpdf/internal/parser"
+	"github.com/coregx/gxpdf/internal/security"
 )
 
 // Sentinel errors returned by incremental updates. Callers map them to their
@@ -126,13 +127,18 @@ type sourceInfo struct {
 func inspectSource(src io.ReadSeeker, pageNum int, validate SourceValidator) (*sourceInfo, error) {
 	r, err := parser.OpenPDFFromReadSeekerWithOptions(src, parser.OpenOptions{Strict: true})
 	if err != nil {
-		// Keep the underlying error reachable (e.g. password-required so the
-		// public layer can classify encrypted input as unsupported).
+		// Encrypted sources are unsupported regardless of the encryption
+		// algorithm or password state; preserve the security cause.
+		if errors.Is(err, security.ErrPasswordRequired) ||
+			errors.Is(err, security.ErrInvalidPassword) ||
+			errors.Is(err, security.ErrUnsupportedVersion) {
+			return nil, fmt.Errorf("%w: encrypted PDF: %w", ErrUnsupported, err)
+		}
 		return nil, fmt.Errorf("%w: %w", ErrCorrupted, err)
 	}
 	if r.Repaired() || r.Recovered() {
 		_ = r.Close()
-		return nil, fmt.Errorf("%w: recovered or repaired source cannot be updated incrementally", ErrUnsupported)
+		return nil, fmt.Errorf("%w: recovered or repaired source cannot be updated incrementally", ErrCorrupted)
 	}
 	info, err := inspectOpenReader(r, pageNum)
 	if err != nil {

@@ -783,6 +783,73 @@ func buildEncryptedPDFBytes(t *testing.T, userPassword string) []byte {
 	return buf.Bytes()
 }
 
+func buildUnsupportedEncryptionPDF(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")
+	offsets := make(map[int]int64)
+	writeObj := func(num int, body string) {
+		offsets[num] = int64(buf.Len())
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	writeObj(1, `<< /Type /Catalog /Pages 2 0 R >>`)
+	writeObj(2, `<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>`)
+	writeObj(3, `<< /Type /Page /Parent 2 0 R >>`)
+	writeObj(4, `<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /O <00> /U <00> >>`)
+	xrefOffset := int64(buf.Len())
+	fmt.Fprintf(&buf, "xref\n0 5\n0000000000 65535 f \n")
+	for num := 1; num <= 4; num++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[num])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 5 /Root 1 0 R /Encrypt 4 0 R /ID [<0102> <0102>] >>\nstartxref\n%d\n%%%%EOF\n", xrefOffset)
+	return buf.Bytes()
+}
+
+func TestAddTextAnnotationIncremental_ErrorClassification(t *testing.T) {
+	// AES-256 V=5 is unsupported encryption: map to ErrUnsupportedFeature and
+	// preserve the security cause, not ErrCorrupted.
+	v5 := buildUnsupportedEncryptionPDF(t)
+	if _, err := OpenFromBytes(v5); err == nil {
+		t.Fatal("V=5 fixture unexpectedly opens")
+	}
+	_, err := AddTextAnnotationIncremental(v5, 1, sampleAnnotation())
+	if !errors.Is(err, ErrUnsupportedFeature) {
+		t.Errorf("V=5 error = %v, want ErrUnsupportedFeature", err)
+	}
+	if errors.Is(err, ErrCorrupted) {
+		t.Errorf("V=5 error = %v, must not be ErrCorrupted", err)
+	}
+	if !errors.Is(err, security.ErrUnsupportedVersion) {
+		t.Errorf("V=5 error = %v, want preserved security.ErrUnsupportedVersion cause", err)
+	}
+
+	// Password-required encrypted input preserves its security cause too.
+	protected := buildEncryptedPDFBytes(t, "secret")
+	_, err = AddTextAnnotationIncremental(protected, 1, sampleAnnotation())
+	if !errors.Is(err, ErrUnsupportedFeature) || errors.Is(err, ErrCorrupted) {
+		t.Errorf("password-protected error = %v, want only ErrUnsupportedFeature", err)
+	}
+	if !errors.Is(err, security.ErrPasswordRequired) {
+		t.Errorf("password-protected error = %v, want preserved ErrPasswordRequired cause", err)
+	}
+
+	// Malformed and repair-required sources stay ErrCorrupted.
+	for name, pdf := range map[string][]byte{
+		"malformed":       []byte("not a pdf"),
+		"requires repair": withStartXRefOffset(validPDFBytes(t, repairObjects()...), "999999999"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := AddTextAnnotationIncremental(pdf, 1, sampleAnnotation())
+			if !errors.Is(err, ErrCorrupted) {
+				t.Errorf("error = %v, want ErrCorrupted", err)
+			}
+			if errors.Is(err, ErrUnsupportedFeature) {
+				t.Errorf("error = %v, must not be ErrUnsupportedFeature", err)
+			}
+		})
+	}
+}
+
 func TestAddTextAnnotationIncremental_EncryptedRejected(t *testing.T) {
 	for _, userPassword := range []string{"secret", ""} {
 		name := "password protected"

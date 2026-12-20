@@ -17,6 +17,10 @@ import (
 // accepted, unresolved destinations yield page 0, missing /Outlines or /Info
 // are fine, and malformed outline entries are skipped.
 //
+// The structural strictness is intentional: a /Count mismatch, an unresolved
+// page-tree kid and an unresolved /Annots reference are reported as errors.
+// There is no relaxed validation mode that silently downgrades them.
+//
 // Validation is lazy: page content streams and arbitrary referenced objects are
 // not parsed.
 func (d *Document) Validate() error {
