@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-21
 
 ### Added
 - **Document structure reading API**: `Page.Geometry` and `Document.PageGeometry` return the effective `/MediaBox`, `/CropBox` and normalized `/Rotate`, resolved through the page tree inheritance chain. `Page.Annotations` and `Document.Annotations` return text notes and links with decoded text strings, raw `/URI` targets and internal destinations resolved to 1-based page numbers (explicit destinations, named destinations in `/Dests` and `/Names /Dests` trees). `Document.Outline` returns the bookmark outline in depth-first order with 1-based levels and pages. `Document.Validate` checks page-tree, geometry and `/Annots` structure strictly while tolerating content-level anomalies that occur in real-world files.
@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Requires Go 1.27 or newer (was Go 1.26).
+- deps: golang.org/x/crypto v0.58.0 → v0.62.0, golang.org/x/net v0.61.0 → v0.65.0, golang.org/x/text v0.43.0 → v0.45.0, excelize v2.11.0 → v2.11.1, mscfb v1.0.9 → v1.0.10, pflag v1.0.10 → v1.1.0, yaml/v3 v3.0.5 → v3.0.6, efp v0.0.2 → v0.0.3-0.20260924042702-217b81952dec.
+
+### Performance
+- **Content-stream numbers are parsed directly** (#128, by @kari-pikkarainen): integer and real operands are converted with `strconv` instead of `fmt.Sscanf`. Parsing a mixed text and graphics stream allocates 39% fewer objects and 27% fewer bytes; extracting positioned text from every page of `testdata/pdfs/issue79/sample.pdf` is 41% faster with 36% fewer allocations.
+- **Short numbers and keywords are lexed without heap buffers** (#132, by @kari-pikkarainen): the lexer gives each token 64 bytes of local storage, cutting a numeric-operand benchmark from 2,802 to 1,002 allocations and from 122,528 to 7,328 bytes. Table extraction over 67 ICDAR PDFs allocates 17–19% fewer objects in Stream, Lattice and Auto modes.
+- **Adjacent glyphs reuse one geometry copy when merged into a run** (#133, by @kari-pikkarainen): merging 1,000 glyphs allocates 13 objects instead of 2,009; extracting text elements and image metadata from 67 ICDAR PDFs allocates 7.9% fewer bytes.
+- **Table extraction parses each page once** (#134, by @kari-pikkarainen): the text and graphics passes share one operator stream. Lattice and Auto extraction over 67 ICDAR PDFs allocate about a third fewer bytes and 39% fewer objects; Stream is unchanged.
+- **Strings and names are lexed without heap buffers** (#135, by @kari-pikkarainen): literal strings, hexadecimal strings and PDF names use 64 bytes of local storage in the lexer; reading 100 short tokens allocates 102 objects instead of 202.
+- **Text extraction batches page operators** (#136, by @kari-pikkarainen): operators after the first 16 are kept in blocks with shared operand storage. A page with 512 text moves and draws allocates 30% fewer objects and 15% fewer bytes; positioned text over 24 financial pages allocates 22% fewer objects. Pages with long operand lists can allocate more bytes even though allocations fall.
 
 ## [0.9.11] - 2026-12-18
 
