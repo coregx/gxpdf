@@ -230,6 +230,14 @@ each candidate is validated on a strict, recovery-free reader before adoption
 (`internal/parser/repair.go`). Lenient off-by-one/nearby object recovery stays off in
 that strict mode.
 
+Incremental updates (`internal/incremental/`) parse the source strictly without
+lenient recovery, clone the page dictionary, append new annotation/page objects
+under the original page object number and generation, and write a new classic
+xref table or uncompressed xref stream that matches the newest section style,
+linked through `/Prev` with preserved trailer keys (`/Root`, `/Info`, `/ID` and
+custom keys). Object numbering covers all xref entry types and trailer `/Size`
+with checked arithmetic and never allocates by declared `/Size`.
+
 Streams loaded through `Reader` resolve indirect `Filter`, `DecodeParms`, filter
 array, and parameter values through the same context-aware object lookup used by
 the rest of parsing. Standalone streams without a reader fail explicitly when a

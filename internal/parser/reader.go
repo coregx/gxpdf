@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/coregx/gxpdf/internal/security"
 	"github.com/coregx/gxpdf/logging"
@@ -106,6 +107,13 @@ type Reader struct {
 	// repaired records that opening adopted a relocated cross-reference
 	// section because the normal startxref/xref path failed.
 	repaired bool
+
+	// recovered records that lenient object recovery was used during reading.
+	recovered atomic.Bool
+
+	// startXRef is the byte offset of the newest cross-reference section,
+	// relative to the %PDF- header.
+	startXRef int64
 }
 
 // OpenOptions configures how a PDF is opened.
@@ -116,11 +124,37 @@ type OpenOptions struct {
 	// xref stream found by scanning a bounded tail of the file; it never
 	// reconstructs objects by scanning raw object headers.
 	Repair bool
+
+	// Strict disables lenient object recovery (off-by-one and nearby-scan
+	// recovery of objects whose parsed number differs from the xref entry).
+	// Used by consumers that must not serialize recovered objects.
+	Strict bool
 }
 
 // Repaired reports whether opening adopted a relocated cross-reference section.
 func (r *Reader) Repaired() bool {
 	return r.repaired
+}
+
+// Recovered reports whether lenient object recovery was used while reading.
+func (r *Reader) Recovered() bool {
+	return r.recovered.Load()
+}
+
+// HeaderOffset returns the number of bytes before the %PDF- header.
+func (r *Reader) HeaderOffset() int64 {
+	return r.headerOffset
+}
+
+// StartXRef returns the byte offset of the newest cross-reference section,
+// relative to the %PDF- header.
+func (r *Reader) StartXRef() int64 {
+	return r.startXRef
+}
+
+// FileSize returns the total byte length of the PDF source.
+func (r *Reader) FileSize() int64 {
+	return r.fileSize
 }
 
 // NewReader creates a new PDF document reader.
@@ -178,6 +212,7 @@ func (r *Reader) openWithPassword(password string) error {
 }
 
 func (r *Reader) openWithPasswordOptions(password string, opts OpenOptions) error {
+	r.strict = opts.Strict
 	if r.src == nil {
 		// File-based path: open the OS file and record its size.
 		file, err := os.Open(r.filename)
@@ -209,6 +244,8 @@ func (r *Reader) openWithPasswordOptions(password string, opts OpenOptions) erro
 		findErr = fmt.Errorf("failed to find startxref: %w", findErr)
 	} else if xrefErr := r.parseXRefAndTrailer(startxrefOffset); xrefErr != nil {
 		findErr = fmt.Errorf("failed to parse xref table: %w", xrefErr)
+	} else {
+		r.startXRef = startxrefOffset
 	}
 	if findErr != nil {
 		if !opts.Repair {
@@ -761,6 +798,7 @@ func (r *Reader) getInUseObject(objectNum int, entry *XRefEntry) (PdfObject, err
 		}
 
 		if recoveredObj != nil {
+			r.recovered.Store(true)
 			logging.Logger().Warn("xref recovery: object number mismatch",
 				slog.Int("expected", objectNum),
 				slog.Int("found", indirectObj.Number),

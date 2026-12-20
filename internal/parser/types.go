@@ -186,6 +186,14 @@ func (s *String) Bytes() []byte {
 	return s.value
 }
 
+// Clone returns a copy of the string preserving its bytes and whether it was
+// written as a literal or hexadecimal string.
+func (s *String) Clone() *String {
+	value := make([]byte, len(s.value))
+	copy(value, s.value)
+	return &String{value: value, isHex: s.isHex}
+}
+
 // IsHex returns true if this is a hexadecimal string.
 func (s *String) IsHex() bool {
 	return s.isHex

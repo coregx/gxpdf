@@ -54,6 +54,7 @@ func (r *Reader) repairXRef(password string) error {
 		r.decryptor = nil
 		r.encryptObjNum = 0
 		r.repaired = true
+		r.startXRef = cand.offset
 		logging.Logger().Warn("repaired PDF: adopted cross-reference section",
 			slog.Int64("offset", cand.offset),
 			slog.String("file", r.filename))
