@@ -131,6 +131,155 @@ func TestPageTree_DepthLimit(t *testing.T) {
 	}
 }
 
+func TestPageObjectNumber(t *testing.T) {
+	r := openTestPDF(t, testCatalog,
+		"<< /Type /Pages /Kids [3 0 R << /Type /Page >>] /Count 2 >>",
+		"<< /Type /Page /Parent 2 0 R >>")
+	if _, err := r.GetPageCount(); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{3, 0} {
+		got, err := r.PageObjectNumber(i)
+		if err != nil || got != want {
+			t.Errorf("PageObjectNumber(%d) = %d, %v; want %d, nil", i, got, err, want)
+		}
+	}
+	if _, err := r.PageObjectNumber(-1); err == nil {
+		t.Error("PageObjectNumber(-1): want error")
+	}
+	if _, err := r.PageObjectNumber(2); err == nil {
+		t.Error("PageObjectNumber(2): want error")
+	}
+}
+
+func TestPageTreeIndirectCount(t *testing.T) {
+	r := openTestPDF(t, testCatalog,
+		"<< /Type /Pages /Kids [3 0 R] /Count 4 0 R >>",
+		"<< /Type /Page /Parent 2 0 R >>",
+		"1")
+	if count, err := r.GetPageCount(); err != nil || count != 1 {
+		t.Fatalf("GetPageCount = %d, %v; want 1, nil", count, err)
+	}
+	issues, err := r.PageTreeIssues()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none (indirect /Count matches)", issues)
+	}
+}
+
+func TestPageTreeIssues(t *testing.T) {
+	tests := []struct {
+		name    string
+		objects []string
+		want    PageTreeIssueKind
+	}{
+		{
+			name: "count mismatch",
+			objects: []string{testCatalog,
+				"<< /Type /Pages /Kids [3 0 R] /Count 2 >>",
+				"<< /Type /Page /Parent 2 0 R >>"},
+			want: PageTreeIssueCountMismatch,
+		},
+		{
+			name: "duplicate node",
+			objects: []string{testCatalog,
+				"<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>",
+				"<< /Type /Page /Parent 2 0 R >>"},
+			want: PageTreeIssueDuplicateNode,
+		},
+		{
+			name: "unresolvable kid",
+			objects: []string{testCatalog,
+				"<< /Type /Pages /Kids [99 0 R 3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R >>"},
+			want: PageTreeIssueUnresolvableKid,
+		},
+		{
+			name: "unexpected type",
+			objects: []string{testCatalog,
+				"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 1 >>",
+				"<< /Type /Font /Subtype /Type1 >>",
+				"<< /Type /Page /Parent 2 0 R >>"},
+			want: PageTreeIssueUnexpectedType,
+		},
+		{
+			name: "missing kids",
+			objects: []string{testCatalog,
+				"<< /Type /Pages /Count 0 >>"},
+			want: PageTreeIssueMissingKids,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := openTestPDF(t, tt.objects...)
+			_, _ = r.GetPageCount()
+			issues, err := r.PageTreeIssues()
+			if err != nil {
+				t.Fatalf("PageTreeIssues: %v", err)
+			}
+			found := false
+			for _, issue := range issues {
+				if issue.Kind == tt.want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("issues = %+v, want kind %q", issues, tt.want)
+			}
+			// The returned slice is a copy: mutating it must not affect the reader.
+			issues[0].Message = "mutated"
+			again, err := r.PageTreeIssues()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if again[0].Message == "mutated" {
+				t.Error("PageTreeIssues returned the internal slice")
+			}
+		})
+	}
+
+	t.Run("valid document has no issues", func(t *testing.T) {
+		r := openTestPDF(t, testCatalog,
+			"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+			"<< /Type /Page /Parent 2 0 R >>")
+		issues, err := r.PageTreeIssues()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(issues) != 0 {
+			t.Fatalf("issues = %+v, want none", issues)
+		}
+	})
+}
+
+func TestPageTreeIssuesDepthLimit(t *testing.T) {
+	const chain = maxPageTreeDepth + 2
+	objects := []string{testCatalog}
+	for i := 0; i < chain; i++ {
+		objects = append(objects, "<< /Type /Pages /Kids ["+strconv.Itoa(i+3)+" 0 R] /Count 1 >>")
+	}
+	objects = append(objects, "<< /Type /Page >>")
+	r := openTestPDF(t, objects...)
+	_, _ = r.GetPageCount()
+	issues, err := r.PageTreeIssues()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasDepth := false
+	for _, issue := range issues {
+		if issue.Kind == PageTreeIssueDepthLimit {
+			hasDepth = true
+			break
+		}
+	}
+	if !hasDepth {
+		t.Fatalf("issues = %+v, want depth-limit", issues)
+	}
+}
+
 // TestPageTree_ConcurrentAccess exercises the lazy index under concurrency
 // (run with -race).
 func TestPageTree_ConcurrentAccess(t *testing.T) {

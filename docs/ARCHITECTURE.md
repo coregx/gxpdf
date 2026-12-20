@@ -162,6 +162,12 @@ tables := doc.ExtractTables()
 text := doc.Page(0).Text()
 ```
 
+Document structure reads (`structure.go`, `geometry.go`, `annotations.go`, `outline.go`,
+`validate.go`) share one bounded resolver over `parser.Reader`. The per-Document page and
+named-destination index is built once (`sync.Once`) and immutable afterwards; page-tree
+anomalies are recorded by the parser walker so `Validate` can report them while tolerant
+reads log and continue.
+
 #### Export API (`export/`)
 
 ```go

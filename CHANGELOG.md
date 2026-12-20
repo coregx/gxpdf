@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Document structure reading API**: `Page.Geometry` and `Document.PageGeometry` return the effective `/MediaBox`, `/CropBox` and normalized `/Rotate`, resolved through the page tree inheritance chain. `Page.Annotations` and `Document.Annotations` return text notes and links with decoded text strings, raw `/URI` targets and internal destinations resolved to 1-based page numbers (explicit destinations, named destinations in `/Dests` and `/Names /Dests` trees). `Document.Outline` returns the bookmark outline in depth-first order with 1-based levels and pages. `Document.Validate` checks page-tree, geometry and `/Annots` structure strictly while tolerating content-level anomalies that occur in real-world files.
+
 ### Changed
 - Requires Go 1.27 or newer (was Go 1.26).
 
