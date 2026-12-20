@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Document structure reading API**: `Page.Geometry` and `Document.PageGeometry` return the effective `/MediaBox`, `/CropBox` and normalized `/Rotate`, resolved through the page tree inheritance chain. `Page.Annotations` and `Document.Annotations` return text notes and links with decoded text strings, raw `/URI` targets and internal destinations resolved to 1-based page numbers (explicit destinations, named destinations in `/Dests` and `/Names /Dests` trees). `Document.Outline` returns the bookmark outline in depth-first order with 1-based levels and pages. `Document.Validate` checks page-tree, geometry and `/Annots` structure strictly while tolerating content-level anomalies that occur in real-world files.
+- **`OpenReader` / `OpenReaderWithContext`** open a PDF from a caller-owned `io.ReadSeeker` without closing it; `Document.Path` reports `"<reader>"`.
+- **Opt-in cross-reference relocation**: `OpenWithOptions`, `OpenFromBytesWithOptions` and `OpenReaderWithOptions` accept `OpenOptions{Repair: true}`. When the normal `startxref`/xref path fails, repair scans a bounded tail of the file for classic xref tables, xref streams and `startxref` offsets, validates each candidate with a strict, recovery-free parse, and adopts the newest structurally valid section. `Document.Repaired` reports whether repair was used. Strict opening remains the default.
+- **Creator `TextAnnotation` options**: `SetRect` sets an explicit normalized icon rectangle, `SetName` sets `/NM`, `SetIcon` sets `/Name`, `SetModified` sets `/M`, and `SetFlags` sets `/F`. The writer also emits `/P` referencing the page for text annotations created through the page writer.
 
 ### Changed
 - Requires Go 1.27 or newer (was Go 1.26).

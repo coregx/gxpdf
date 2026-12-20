@@ -98,6 +98,29 @@ type Reader struct {
 	// encryptObjNum is the object number of the /Encrypt dictionary itself.
 	// This object must NOT be decrypted.
 	encryptObjNum int
+
+	// strict disables lenient object recovery (off-by-one and nearby-scan).
+	// Used while validating repair candidates and for incremental writing.
+	strict bool
+
+	// repaired records that opening adopted a relocated cross-reference
+	// section because the normal startxref/xref path failed.
+	repaired bool
+}
+
+// OpenOptions configures how a PDF is opened.
+type OpenOptions struct {
+	// Repair enables bounded cross-reference section relocation when the
+	// normal startxref/xref path fails (strict opening is the default).
+	// Relocation adopts the newest structurally valid classic xref table or
+	// xref stream found by scanning a bounded tail of the file; it never
+	// reconstructs objects by scanning raw object headers.
+	Repair bool
+}
+
+// Repaired reports whether opening adopted a relocated cross-reference section.
+func (r *Reader) Repaired() bool {
+	return r.repaired
 }
 
 // NewReader creates a new PDF document reader.
@@ -151,6 +174,10 @@ func (r *Reader) Open() error {
 // For file-based readers (src == nil) this opens the file and caches its size.
 // For in-memory readers (src already set) this skips file I/O.
 func (r *Reader) openWithPassword(password string) error {
+	return r.openWithPasswordOptions(password, OpenOptions{})
+}
+
+func (r *Reader) openWithPasswordOptions(password string, opts OpenOptions) error {
 	if r.src == nil {
 		// File-based path: open the OS file and record its size.
 		file, err := os.Open(r.filename)
@@ -176,17 +203,22 @@ func (r *Reader) openWithPassword(password string) error {
 	r.version = version
 	r.headerOffset = headerOffset
 
-	// Find startxref offset
-	startxrefOffset, err := r.findStartXRef()
-	if err != nil {
-		_ = r.Close()
-		return fmt.Errorf("failed to find startxref: %w", err)
+	// Locate startxref and parse the cross-reference chain. Repair is opt-in.
+	startxrefOffset, findErr := r.findStartXRef()
+	if findErr != nil {
+		findErr = fmt.Errorf("failed to find startxref: %w", findErr)
+	} else if xrefErr := r.parseXRefAndTrailer(startxrefOffset); xrefErr != nil {
+		findErr = fmt.Errorf("failed to parse xref table: %w", xrefErr)
 	}
-
-	// Parse XRef and trailer
-	if err := r.parseXRefAndTrailer(startxrefOffset); err != nil {
-		_ = r.Close()
-		return fmt.Errorf("failed to parse xref table: %w", err)
+	if findErr != nil {
+		if !opts.Repair {
+			_ = r.Close()
+			return findErr
+		}
+		if repairErr := r.repairXRef(password); repairErr != nil {
+			_ = r.Close()
+			return fmt.Errorf("%w; repair failed: %w", findErr, repairErr)
+		}
 	}
 
 	// Initialize decryption if the PDF is encrypted
@@ -708,21 +740,23 @@ func (r *Reader) getInUseObject(objectNum int, entry *XRefEntry) (PdfObject, err
 		var recoveredObj *IndirectObject
 		var recoveryStrategy string
 
-		// Strategy 1: If found object N-1, try offset for object N+1 (off-by-one pattern)
-		if indirectObj.Number == objectNum-1 {
-			if nextEntry, ok := r.xrefTable.GetEntry(objectNum + 1); ok && nextEntry.Type == XRefEntryInUse {
-				if obj, err := r.parseObjectAtOffset(nextEntry.Offset); err == nil && obj.Number == objectNum {
-					recoveredObj = obj
-					recoveryStrategy = "off-by-one"
+		if !r.strict {
+			// Strategy 1: If found object N-1, try offset for object N+1 (off-by-one pattern)
+			if indirectObj.Number == objectNum-1 {
+				if nextEntry, ok := r.xrefTable.GetEntry(objectNum + 1); ok && nextEntry.Type == XRefEntryInUse {
+					if obj, err := r.parseObjectAtOffset(nextEntry.Offset); err == nil && obj.Number == objectNum {
+						recoveredObj = obj
+						recoveryStrategy = "off-by-one"
+					}
 				}
 			}
-		}
 
-		// Strategy 2: Scan nearby (4KB each direction)
-		if recoveredObj == nil {
-			recoveredObj = r.scanForObject(objectNum, entry.Offset)
-			if recoveredObj != nil {
-				recoveryStrategy = "nearby-scan"
+			// Strategy 2: Scan nearby (4KB each direction)
+			if recoveredObj == nil {
+				recoveredObj = r.scanForObject(objectNum, entry.Offset)
+				if recoveredObj != nil {
+					recoveryStrategy = "nearby-scan"
+				}
 			}
 		}
 
@@ -1715,6 +1749,71 @@ func (r *Reader) decryptParsedObject(obj PdfObject, objNum, genNum int) PdfObjec
 // returns, because bytes.NewReader retains its own reference.
 func OpenPDFFromBytes(data []byte) (*Reader, error) {
 	return openFromBytesWithPassword(data, "")
+}
+
+// OpenPDFWithOptions opens a PDF file with the given options.
+func OpenPDFWithOptions(filename string, opts OpenOptions) (*Reader, error) {
+	reader := NewReader(filename)
+	if err := reader.openWithPasswordOptions("", opts); err != nil {
+		return nil, err
+	}
+	return reader, nil
+}
+
+// OpenPDFFromBytesWithOptions opens an in-memory PDF with the given options.
+func OpenPDFFromBytesWithOptions(data []byte, opts OpenOptions) (*Reader, error) {
+	reader := NewReaderFromBytes(data)
+	if err := reader.openWithPasswordOptions("", opts); err != nil {
+		return nil, err
+	}
+	return reader, nil
+}
+
+// NewReaderFromReadSeeker creates a reader backed by a caller-owned
+// io.ReadSeeker. The seeker is read from offset 0 and its size is discovered
+// with Seek; Close does not close the caller's seeker. The caller must not use
+// the seeker concurrently while the Reader is in use.
+func NewReaderFromReadSeeker(src io.ReadSeeker) (*Reader, error) {
+	if src == nil {
+		return nil, fmt.Errorf("nil ReadSeeker")
+	}
+	end, err := src.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine reader size: %w", err)
+	}
+	if end < 0 {
+		return nil, fmt.Errorf("invalid reader size %d", end)
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek reader to start: %w", err)
+	}
+	return &Reader{
+		src:         src,
+		fileSize:    end,
+		objectCache: make(map[int]PdfObject),
+		objStmCache: make(map[int]map[int]PdfObject),
+	}, nil
+}
+
+// OpenPDFFromReadSeeker opens a PDF from a caller-owned io.ReadSeeker.
+//
+// The seeker is read from offset 0; Close does not close it. The caller must
+// not read, seek or write the seeker while the Reader is in use.
+func OpenPDFFromReadSeeker(src io.ReadSeeker) (*Reader, error) {
+	return OpenPDFFromReadSeekerWithOptions(src, OpenOptions{})
+}
+
+// OpenPDFFromReadSeekerWithOptions opens a PDF from a caller-owned
+// io.ReadSeeker with the given options.
+func OpenPDFFromReadSeekerWithOptions(src io.ReadSeeker, opts OpenOptions) (*Reader, error) {
+	reader, err := NewReaderFromReadSeeker(src)
+	if err != nil {
+		return nil, err
+	}
+	if err := reader.openWithPasswordOptions("", opts); err != nil {
+		return nil, err
+	}
+	return reader, nil
 }
 
 // OpenPDFFromBytesWithPassword opens an encrypted PDF from an in-memory byte slice

@@ -1,6 +1,10 @@
 package document
 
-import "errors"
+import (
+	"errors"
+	"math"
+	"time"
+)
 
 // AnnotationType represents the type of PDF annotation.
 type AnnotationType int
@@ -148,6 +152,20 @@ type TextAnnotation struct {
 
 	// Open indicates if the pop-up should be open by default.
 	Open bool
+
+	// Name is the annotation name (/NM), a unique identifier within the file.
+	Name string
+
+	// Icon is the text annotation icon name (/Name), e.g. "Comment" or "Note".
+	// Empty means the entry is omitted.
+	Icon string
+
+	// Modified is the modification date (/M). Zero omits the entry.
+	Modified time.Time
+
+	// Flags is the annotation flags value (/F), e.g. 4 for Print.
+	// Zero omits the entry.
+	Flags int
 }
 
 // NewTextAnnotation creates a new text (sticky note) annotation.
@@ -177,6 +195,11 @@ func (a *TextAnnotation) SetOpen(open bool) {
 
 // Validate checks if the text annotation is valid.
 func (a *TextAnnotation) Validate() error {
+	for _, v := range a.Rect {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return ErrInvalidAnnotationRect
+		}
+	}
 	if a.Rect[0] >= a.Rect[2] || a.Rect[1] >= a.Rect[3] {
 		return ErrInvalidAnnotationRect
 	}
@@ -371,10 +394,10 @@ func (a *StampAnnotation) Validate() error {
 	return nil
 }
 
-// isValidColor checks if all color components are in range [0, 1].
+// isValidColor checks if all color components are finite and in range [0, 1].
 func isValidColor(c [3]float64) bool {
 	for i := 0; i < 3; i++ {
-		if c[i] < 0 || c[i] > 1 {
+		if math.IsNaN(c[i]) || math.IsInf(c[i], 0) || c[i] < 0 || c[i] > 1 {
 			return false
 		}
 	}

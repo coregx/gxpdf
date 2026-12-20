@@ -222,6 +222,14 @@ payloads when the original encoded image is required for export. JPXDecode
 currently fails explicitly because the Image value object has no JPEG 2000
 representation; encoded JPX bytes are never exposed as decoded pixels.
 
+Opening accepts a path, in-memory bytes, or a caller-owned `io.ReadSeeker` (size
+discovered via `Seek`, the reader is never closed by the library). Opt-in repair
+(`OpenOptions{Repair: true}`) relocates a failed `startxref`/xref section by scanning
+a bounded file tail for classic xref tables, xref streams and `startxref` offsets;
+each candidate is validated on a strict, recovery-free reader before adoption
+(`internal/parser/repair.go`). Lenient off-by-one/nearby object recovery stays off in
+that strict mode.
+
 Streams loaded through `Reader` resolve indirect `Filter`, `DecodeParms`, filter
 array, and parameter values through the same context-aware object lookup used by
 the rest of parsing. Standalone streams without a reader fail explicitly when a
