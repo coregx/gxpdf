@@ -23,8 +23,7 @@ const (
 )
 
 type repairCandidate struct {
-	offset        int64 // offset relative to the %PDF- header
-	fromStartXRef bool  // referenced by a startxref marker in the scan tail
+	offset int64 // offset relative to the %PDF- header
 }
 
 // repairXRef attempts to relocate the cross-reference section after the normal
@@ -99,27 +98,25 @@ func (r *Reader) tryRepairCandidate(password string, offset int64) (*Reader, boo
 	return trial, true
 }
 
-// findRepairCandidates scans a bounded tail of the file (newest bytes first)
-// for startxref offsets, classic xref table headers and xref-stream objects.
-// Candidates referenced by a startxref marker are tried before raw scan
-// matches; within each class newer offsets are tried first.
+// findRepairCandidates scans a bounded tail of the file for startxref offsets,
+// classic xref table headers and xref-stream objects. Candidates are ordered
+// by descending offset so the newest structurally valid section wins.
 func (r *Reader) findRepairCandidates() []repairCandidate {
 	buf, base, err := r.readRepairTail()
 	if err != nil {
 		return nil
 	}
-	fromMarkers := make(map[int64]struct{})
-	raw := make(map[int64]struct{})
+	found := make(map[int64]struct{})
 
-	add := func(offset int64, set map[int64]struct{}) {
-		if offset < 0 || len(set) >= maxRepairCandidates {
+	add := func(offset int64) {
+		if offset < 0 {
 			return
 		}
 		abs := offset + r.headerOffset
 		if abs < 0 || abs >= r.fileSize {
 			return
 		}
-		set[offset] = struct{}{}
+		found[offset] = struct{}{}
 	}
 
 	scanBackward := func(needle []byte, visit func(idx int)) {
@@ -138,7 +135,7 @@ func (r *Reader) findRepairCandidates() []repairCandidate {
 	scanBackward([]byte("startxref"), func(idx int) {
 		after := idx + len("startxref")
 		if offset, ok := parseRepairOffset(buf[after:]); ok {
-			add(offset, fromMarkers)
+			add(offset)
 		}
 	})
 
@@ -154,31 +151,22 @@ func (r *Reader) findRepairCandidates() []repairCandidate {
 		if after < len(buf) && !isPDFWhitespace(buf[after]) {
 			return
 		}
-		add(base+int64(idx)-r.headerOffset, raw)
+		add(base + int64(idx) - r.headerOffset)
 	})
 
 	// 3. Xref stream objects: encode /XRef in their dictionary; walk back to
 	// the enclosing "N G obj" header and try that offset.
 	scanBackward([]byte("/XRef"), func(idx int) {
 		if headerStart, ok := findObjectHeaderStart(buf, idx); ok {
-			add(base+int64(headerStart)-r.headerOffset, raw)
+			add(base + int64(headerStart) - r.headerOffset)
 		}
 	})
 
-	candidates := make([]repairCandidate, 0, len(fromMarkers)+len(raw))
-	for off := range fromMarkers {
-		candidates = append(candidates, repairCandidate{offset: off, fromStartXRef: true})
-	}
-	for off := range raw {
-		if _, dup := fromMarkers[off]; dup {
-			continue
-		}
+	candidates := make([]repairCandidate, 0, len(found))
+	for off := range found {
 		candidates = append(candidates, repairCandidate{offset: off})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].fromStartXRef != candidates[j].fromStartXRef {
-			return candidates[i].fromStartXRef
-		}
 		return candidates[i].offset > candidates[j].offset
 	})
 	if len(candidates) > maxRepairCandidates {
