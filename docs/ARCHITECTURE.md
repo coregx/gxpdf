@@ -2,8 +2,8 @@
 
 Technical architecture overview of the GxPDF PDF library.
 
-**Version**: v0.9.4+
-**Last Updated**: 2026-09-08
+**Version**: v0.10.0
+**Last Updated**: 2026-12-21
 
 ## Project Structure
 
@@ -24,6 +24,7 @@ github.com/coregx/gxpdf
     ├── encoding/         # Reusable binary codecs and image encoding (Flate, DCT)
     ├── extractor/        # Text, image, graphics extraction
     ├── fonts/            # Font handling (Standard 14 + TTF/OTF)
+    ├── incremental/      # Incremental PDF updates (text annotations)
     ├── linebreak/        # Line break opportunities inside words (CJK, kinsoku)
     ├── models/           # Data models
     │   ├── content/      # Content stream models
@@ -556,16 +557,16 @@ go test -bench=. -benchmem ./...
 
 ## Future Roadmap
 
-### v0.7.0 "Builder & Signatures" (Done, unreleased)
+### v0.7.0 "Builder & Signatures" (Released)
 
 - [x] Declarative Builder API (layout/ + builder/)
 - [x] Enterprise Tables (ColSpan, RowSpan, header repeat, page split)
 - [x] Rich Text (mixed-style inline text with baseline alignment)
 - [x] Digital Signatures (PAdES B-B/B-T, CMS/PKCS#7, RSA + ECDSA, zero deps)
 - [x] Text Measurement API (Standard 14 + TTF font metrics)
-- [x] Coverage 80%+ on all new packages (layout 85.7%, builder 80.6%, signature 80.7%)
+- [x] Coverage 80%+ on all new packages (layout 92.1%, builder 95.9%, signature 84.9%)
 
-### v0.8.0 "Generation Platform" (Planned)
+### Planned: Generation Platform
 
 - [ ] HTML to PDF (separate module, uses Builder API)
 - [ ] QR Code + Barcode (Code128, EAN-13)

@@ -280,9 +280,9 @@ Community-driven release — all three extraction features requested by @joa23:
 | In-Memory PDF Opening | Done | v0.8.0 |
 | Embedded Font Extraction | Done | v0.8.0 |
 | Vector Graphics Extraction | Done | v0.8.0 |
-| Document Structure Reading (geometry, annotations, outline, validation) | Done | Unreleased |
-| Incremental Text Annotation Updates | Done | Unreleased |
-| Merged Cell Detection (Lattice) | Done | Unreleased |
+| Document Structure Reading (geometry, annotations, outline, validation) | Done | v0.10.0 |
+| Incremental Text Annotation Updates | Done | v0.10.0 |
+| Merged Cell Detection (Lattice) | Done | v0.9.0 |
 | Scientific Paper Text Extraction | Planned | v0.9.0 |
 | HTML to PDF | Planned | v1.0.0 |
 | PDF/A Compliance | Planned | v0.9.0 |
@@ -317,7 +317,7 @@ Community-driven release — all three extraction features requested by @joa23:
 | feat-039 | Invoice Template | P3 | Backlog | Pre-built invoice |
 | feat-040 | Chart Integration | P3 | Backlog | Embed charts |
 | feat-041 | PDF Render | P3 | Backlog | Render to images |
-| feat-103 | Multi-Line Cell Text Extraction | **P2** | **In Progress** | Repair split section codes across PDF rows; 277/306 sections (90.5%) |
+| feat-103 | Multi-Line Cell Text Extraction | **P2** | **In Progress** | Repair split section codes across PDF rows; 306/311 sections (98.4%) |
 
 ## Architecture
 

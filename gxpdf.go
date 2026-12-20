@@ -27,11 +27,15 @@
 //
 // # Features
 //
-//   - PDF reading and parsing
+//   - PDF reading and parsing, including encrypted files, in-memory bytes,
+//     caller-owned readers and opt-in cross-reference repair
+//   - Document structure reads: page geometry, annotations and links, outline, validation
+//   - Incremental text annotation updates
 //   - Table extraction with 4-Pass Hybrid detection (100% accuracy on bank statements)
 //   - Text extraction with position information
+//   - PDF creation with the creator and builder packages
+//   - Digital signatures with the signature package
 //   - Export to CSV, JSON, Excel
-//   - PDF creation (coming soon)
 //
 // # Thread Safety
 //
