@@ -248,6 +248,19 @@ func TestFontDecoder_RealWorldCyrillic(t *testing.T) {
 	})
 }
 
+func TestFontDecoder_GBK_EUC(t *testing.T) {
+	t.Run("Chinese text in GBK from real PDF", func(t *testing.T) {
+		decoder := NewFontDecoder(nil, "GBK-EUC-H", true)
+		decoder.isCompositeFont = true
+
+		// Glyph sequence for "通用"
+		// [<cda8d3c3>] TJ
+		glyphs := []byte{0xcd, 0xa8, 0xd3, 0xc3}
+		result := decoder.DecodeString(glyphs)
+		assert.Equal(t, "通用", result)
+	})
+}
+
 func BenchmarkFontDecoder_DecodeCyrillic(b *testing.B) {
 	cmap := NewCMapTable("TestCMap")
 	for i := uint16(0); i < 256; i++ {
