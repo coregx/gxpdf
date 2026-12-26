@@ -259,6 +259,46 @@ func TestFontDecoder_GBK_EUC(t *testing.T) {
 		result := decoder.DecodeString(glyphs)
 		assert.Equal(t, "通用", result)
 	})
+	t.Run("GBK-EUC-V from real PDF", func(t *testing.T) {
+		decoder := NewFontDecoder(nil, "GBK-EUC-V", true)
+		decoder.isCompositeFont = true
+
+		// Glyph sequence for "文献"
+		// (\316\304)Tj (\317\327)Tj
+		glyphs := []byte{0316, 0304, 0317, 0327}
+		result := decoder.DecodeString(glyphs)
+		assert.Equal(t, "文献", result)
+	})
+	t.Run("mixed ASCII and GBK", func(t *testing.T) {
+		decoder := NewFontDecoder(nil, "GBK-EUC-H", true)
+		decoder.isCompositeFont = true
+
+		// Glyph sequence for "A通用B"
+		glyphs := []byte{0x41, 0xcd, 0xa8, 0xd3, 0xc3, 0x42}
+		result := decoder.DecodeString(glyphs)
+		assert.Equal(t, "A通用B", result)
+	})
+	t.Run("odd length, invalid bytes", func(t *testing.T) {
+		decoder := NewFontDecoder(nil, "GBK-EUC-H", true)
+		decoder.isCompositeFont = true
+
+		// cda8 -> "通" d3c3 -> "用" but missing last byte
+		glyphs := []byte{0xcd, 0xa8, 0xd3}
+		result := decoder.DecodeString(glyphs)
+		assert.Equal(t, "通\uFFFD", result)
+	})
+	t.Run("use ToUnicode first", func(t *testing.T) {
+		cmap := NewCMapTable("test")
+		cmap.AddMapping(0xcda8, '中')
+		cmap.AddMapping(0xd3c3, '文')
+		decoder := NewFontDecoder(cmap, "GBK-EUC-H", true)
+		decoder.isCompositeFont = true
+
+		// "通用" in GBK but mapped to "中文" via ToUnicode
+		glyphs := []byte{0xcd, 0xa8, 0xd3, 0xc3}
+		result := decoder.DecodeString(glyphs)
+		assert.Equal(t, "中文", result)
+	})
 }
 
 func BenchmarkFontDecoder_DecodeCyrillic(b *testing.B) {
